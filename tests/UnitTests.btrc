@@ -1,14 +1,26 @@
 import Library.Core.Bytes;
+import Library.Core.Collections.Vector;
+import Library.Core.Commands.Command;
+import Library.Core.Commands;
+import Library.Core.Data.JSON;
+import Library.Interop.MCP.MCPServer;
 import Library.Media.Image;
 import Library.System.FileSystem;
 import Library.System.FileSystem.IO;
 import Library.System.Platform;
 import Library.System.Process;
+import Library.System.Telemetry.SessionStore;
+import Library.System.Telemetry;
 import Library.Testing;
+import Library.Testing.Goals.GoalGraph;
+import Library.Testing.Goals.GoalManifest;
+import Library.Testing.Goals.GoalsMCP;
 import Library.UI.Native.Tray;
 import Library.UI.Native.Tray.TrayModel;
 
+import btrvpn.Commands;
 import btrvpn.Executable;
+import btrvpn.GoalsBridge;
 import btrvpn.Icon;
 import btrvpn.KillSwitch;
 import btrvpn.Profile;
@@ -414,6 +426,200 @@ void testSiblingExecutableResolution() {
 	} finally { dir.cleanup(); }
 }
 
+class UnitMockCommandTarget implements IVpnCommandTarget {
+	public string activePath = "";
+	public Vector<string> recents = [];
+	public bool ksArmed = false;
+	public bool connected = false;
+	public bool pickerOpen = false;
+	public bool settingsOpen = false;
+	public bool goalsOpen = false;
+	public bool hasErr = false;
+	public string lastCopied = "";
+
+	public UnitMockCommandTarget() {}
+
+	public string digest() { return f"{self.activePath}|{self.recents.length}|{(self.ksArmed ? 1 : 0)}"; }
+
+	public string cmdActiveProfilePath() { return self.activePath; }
+
+	public Vector<string> cmdRecentProfilePaths() { return VpnProfileEdit.copyStrings(self.recents); }
+
+	public bool cmdIsKillSwitchArmed() { return self.ksArmed; }
+
+	public bool cmdIsClosed() { return false; }
+
+	public bool cmdIsTransitioning() { return false; }
+
+	public bool cmdIsConnected() { return self.connected; }
+
+	public bool cmdHasProfile() { return !self.activePath.isEmpty(); }
+
+	public bool cmdHasEndpoint() { return !self.activePath.isEmpty(); }
+
+	public bool cmdHasAddress() { return !self.activePath.isEmpty(); }
+
+	public bool cmdProfileExists() { return !self.activePath.isEmpty(); }
+
+	public bool cmdHasError() { return self.hasErr; }
+
+	public JSONValue cmdStatusJSON() {
+		var obj = JSONValue.makeObject();
+		obj.set("phase", JSONValue.makeString(self.connected ? "connected" : (self.activePath.isEmpty() ? "first-run" : "disconnected")));
+		obj.set("profilePath", JSONValue.makeString(self.activePath));
+		obj.set("recentCount", JSONValue.makeInt(self.recents.length));
+		obj.set("killSwitchArmed", JSONValue.makeBool(self.ksArmed));
+		obj.set("serverPickerOpen", JSONValue.makeBool(self.pickerOpen));
+		obj.set("settingsOpen", JSONValue.makeBool(self.settingsOpen));
+		obj.set("goalsDrawerOpen", JSONValue.makeBool(self.goalsOpen));
+		obj.set("lastCopied", JSONValue.makeString(self.lastCopied));
+		return obj;
+	}
+
+	public bool cmdSelectProfile(string path) {
+		self.activePath = path;
+		Vector<string> next = [path];
+		for item in self.recents {
+			if (item != path && next.length < 5) { next.push(item); }
+		}
+		self.recents = next;
+		return true;
+	}
+
+	public bool cmdChooseFile(string optionalPath) { return self.cmdSelectProfile(optionalPath.isEmpty() ? "us-west.conf" : optionalPath); }
+
+	public void cmdClearRecentProfiles() { self.recents = []; }
+
+	public void cmdRestoreProfileState(string activePath, Vector<string> recentPaths) {
+		self.activePath = activePath;
+		self.recents = VpnProfileEdit.copyStrings(recentPaths);
+	}
+
+	public void cmdConnect() { self.connected = true; }
+
+	public void cmdDisconnect() { self.connected = false; }
+
+	public void cmdToggleTunnel() { self.connected = !self.connected; }
+
+	public void cmdReconnect() { self.connected = true; }
+
+	public void cmdRefresh() {}
+
+	public bool cmdSetKillSwitch(bool enabled) {
+		self.ksArmed = enabled;
+		return true;
+	}
+
+	public void cmdToggleKillSwitch() { self.ksArmed = !self.ksArmed; }
+
+	public void cmdOpenServerPicker() { self.pickerOpen = true; }
+
+	public void cmdCloseServerPicker() { self.pickerOpen = false; }
+
+	public bool cmdSelectRecentAt(int index) {
+		if (index < 0 || index >= self.recents.length) { return false; }
+		return self.cmdSelectProfile(self.recents.get(index));
+	}
+
+	public void cmdOpenSettings() { self.settingsOpen = true; }
+
+	public void cmdCloseSettings() { self.settingsOpen = false; }
+
+	public void cmdCopyEndpoint() { self.lastCopied = "198.51.100.10:51820"; }
+
+	public void cmdCopyTunnelIp() { self.lastCopied = "10.100.0.2/24"; }
+
+	public void cmdCopyConfigPath() { self.lastCopied = self.activePath; }
+
+	public void cmdRevealConfig() {}
+
+	public void cmdCopyError() { self.lastCopied = "error"; }
+
+	public void cmdDismissError() { self.hasErr = false; }
+
+	public void cmdOpenGoalsDrawer() { self.goalsOpen = true; }
+
+	public void cmdCloseGoalsDrawer() { self.goalsOpen = false; }
+}
+
+void testGoalsManifestCommandsAndMcp() {
+	Expect.isFalse(Telemetry.isEnabled(), "local session telemetry defaults to OFF");
+
+	string manifestPath = VpnGoalsManifestLoader.discoverManifestPath();
+	Expect.isFalse(manifestPath.isEmpty(), "discovers goals.toml manifest");
+	var manifest = GoalManifest.load(manifestPath);
+	Expect.intEq(manifest.schema, 1, "goals.toml schema is 1");
+	Expect.strEq(manifest.app, "btrvpn", "goals.toml app is btrvpn");
+	Expect.intEq(manifest.goals.length, 6, "6 product goals declared");
+	Expect.intEq(manifest.journeys.length, 7, "7 journeys declared");
+	Expect.intEq(manifest.actions.length, 24, "24 actions declared");
+
+	// Canonical TOML round-trip losslessness
+	string canonical = manifest.toTOML();
+	var reparsed = GoalManifest.parse(canonical, "roundtrip.toml");
+	Expect.intEq(reparsed.goals.length, manifest.goals.length, "canonical TOML round-trips goals");
+	Expect.intEq(reparsed.journeys.length, manifest.journeys.length, "canonical TOML round-trips journeys");
+	Expect.intEq(reparsed.actions.length, manifest.actions.length, "canonical TOML round-trips actions");
+
+	var target = UnitMockCommandTarget();
+	var commands = VpnCommands.create(target);
+	try {
+		GoalsMCP.attachApp(commands, manifest, null, VpnGoalsManifestLoader.resolveFixtureRoot(manifestPath), 60);
+		Expect.isFalse(Telemetry.isEnabled(), "GoalsMCP.attachApp with store=null keeps telemetry OFF by default");
+
+		// 100% 1:1 command-to-action validation: 0 unmapped commands, 0 orphan actions, 0 errors
+		var issues = GoalGraph(manifest).validate(commands);
+		Expect.intEq(issues.length, 0, "GoalGraph.validate(commands) has zero errors or warnings");
+
+		// Undo/redo round-trip on all 4 COMMAND_EDIT commands
+		Expect.isTrue(commands.invoke("profile.select", JSONValue.parse("{\"path\": \"us-west.conf\"}"), COMMAND_SOURCE_SCRIPT).ok(), "profile.select succeeds");
+		Expect.isTrue(commands.invoke("profile.select", JSONValue.parse("{\"path\": \"eu-frankfurt.conf\"}"), COMMAND_SOURCE_SCRIPT).ok(), "second profile.select succeeds");
+		Expect.strEq(target.activePath, "eu-frankfurt.conf", "active profile updated");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok(), "undo profile.select succeeds");
+		Expect.strEq(target.activePath, "us-west.conf", "undo restores previous profile");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok(), "redo profile.select succeeds");
+		Expect.strEq(target.activePath, "eu-frankfurt.conf", "redo reapplies profile");
+
+		Expect.isTrue(commands.invoke("picker.select-recent", JSONValue.parse("{\"index\": 1}"), COMMAND_SOURCE_SCRIPT).ok(), "picker.select-recent succeeds");
+		Expect.strEq(target.activePath, "us-west.conf", "picker switched back to us-west");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok(), "undo picker.select-recent succeeds");
+		Expect.strEq(target.activePath, "eu-frankfurt.conf", "undo restores pre-picker profile");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok(), "redo picker.select-recent succeeds");
+
+		Expect.isTrue(commands.invoke("profile.clear-recent", null, COMMAND_SOURCE_SCRIPT).ok(), "profile.clear-recent succeeds");
+		Expect.intEq(target.recents.length, 0, "recent list cleared");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok(), "undo profile.clear-recent succeeds");
+		Expect.intEq(target.recents.length, 2, "undo restores recent list");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok(), "redo profile.clear-recent succeeds");
+		Expect.intEq(target.recents.length, 0, "redo re-clears recent list");
+
+		Expect.isTrue(commands.invoke("killswitch.set", JSONValue.parse("{\"enabled\": true}"), COMMAND_SOURCE_SCRIPT).ok(), "killswitch.set succeeds");
+		Expect.isTrue(target.ksArmed, "kill switch armed");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok(), "undo killswitch.set succeeds");
+		Expect.isFalse(target.ksArmed, "undo disarms kill switch");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok(), "redo killswitch.set succeeds");
+		Expect.isTrue(target.ksArmed, "redo re-arms kill switch");
+
+		// MCPServer exposes all 12 standard goals.* / telemetry.* tools + 24 app tools + 5 built-ins
+		var mcp = MCPServer(commands, "btrvpn", "0.1.0");
+		string listReply = mcp.handleText("{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/list\"}");
+		Vector<string> expectedTools = [
+			"goals.list", "goals.tree", "goals.coverage", "goals.gaps",
+			"goals.play", "goals.run", "goals.stop",
+			"telemetry.status", "telemetry.toggle", "telemetry.sessions",
+			"telemetry.inspect", "telemetry.export",
+			"vpn.status", "profile.select", "killswitch.set", "debug.open-goals"
+		];
+		for tool in expectedTools {
+			Expect.contains(listReply, f"\"{tool}\"", f"MCP tools/list exposes {tool}");
+		}
+		string statusReply = mcp.handleText("{\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"tools/call\", \"params\": {\"name\": \"telemetry.status\", \"arguments\": {}}}");
+		Expect.contains(statusReply, "\"enabled\":false", "MCP telemetry.status reports enabled=false");
+	} finally {
+		Telemetry.detach();
+	}
+}
+
 int main() {
 	testSettings();
 	testProfileParsing();
@@ -422,6 +628,7 @@ int main() {
 	testKillSwitchRulesAndHonestUiContract();
 	testTunnelKeyHygieneAndPortability();
 	testSiblingExecutableResolution();
-	print("PASS: settings, persisted uptime, WireGuard profile parser, error normalizer, dynamic backingScale icons, nftables/pf Kill Switch rules & honest UI contract, private key hygiene, and sibling binary resolution");
+	testGoalsManifestCommandsAndMcp();
+	print("PASS: settings, persisted uptime, WireGuard profile parser, error normalizer, dynamic backingScale icons, nftables/pf Kill Switch rules & honest UI contract, private key hygiene, sibling binary resolution, and Goals/Commands/MCP 100% validation");
 	return 0;
 }

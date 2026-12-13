@@ -1,1 +1,1 @@
-{"manifest-hash":"3494090a805d401030afe86971da07b063c47ec398676a59112963bbbabc70fd","packages":[{"dependencies":{},"manifest-hash":"6879fd756026f879edf136532ccdd1e3121aa3be302b72bc2408ce936e7826e2","name":"btrvpn","source":{"path":"."}}],"root":"btrvpn","schema":3}
+{"manifest-hash":"0556d4cb0c800ffffb673700306b71b6cf438fa9d65573eed903c341c0895172","packages":[{"dependencies":{},"manifest-hash":"7f9a34796b189b8f680f8938afd666b9d8dfd7035e17919961782db7f69ed8bf","name":"btrvpn","source":{"path":"."}}],"root":"btrvpn","schema":3}

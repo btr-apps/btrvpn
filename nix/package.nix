@@ -30,12 +30,17 @@ in rec {
     };
     linkPlan = true;
     buildInputs = pkgs.lib.optionals isLinux [ pkgs.gtk4 pkgs.wayland pkgs.libx11 ];
-    postInstall = if isLinux then ''
+    postInstall = ''
+      mkdir -p "$out/share/btrvpn/resources/fixtures"
+      cp "${../goals.toml}" "$out/share/btrvpn/goals.toml"
+      cp -r "${../resources/fixtures/goals}" "$out/share/btrvpn/resources/fixtures/goals"
+    '' + (if isLinux then ''
       wrapProgram "$out/bin/btrvpn" \
         --prefix LD_LIBRARY_PATH : "${pkgs.vulkan-loader}/lib" \
         --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.networkmanager pkgs.nftables ]}" \
         --set BTRVPN_NMCLI_BIN "${pkgs.networkmanager}/bin/nmcli" \
-        --set BTRVPN_KILLSWITCH_BIN "/run/wrappers/bin/btrvpn-killswitch"
+        --set BTRVPN_KILLSWITCH_BIN "/run/wrappers/bin/btrvpn-killswitch" \
+        --set BTRVPN_SHARE_DIR "$out/share/btrvpn"
       wrapProgram "$out/bin/btrvpn-tray" \
         --prefix LD_LIBRARY_PATH : "${pkgs.vulkan-loader}/lib" \
         --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.networkmanager pkgs.nftables ]}" \
@@ -43,9 +48,11 @@ in rec {
         --set BTRVPN_NMCLI_BIN "${pkgs.networkmanager}/bin/nmcli" \
         --set BTRVPN_KILLSWITCH_BIN "/run/wrappers/bin/btrvpn-killswitch"
     '' else ''
+      wrapProgram "$out/bin/btrvpn" \
+        --set BTRVPN_SHARE_DIR "$out/share/btrvpn"
       wrapProgram "$out/bin/btrvpn-tray" \
         --set BTRVPN_BIN "$out/bin/btrvpn"
-    '';
+    '');
   };
 
   # The icon as Steam and other launchers that take no SVG want it.

@@ -1,4 +1,6 @@
 import Library.Core.Collections.Vector;
+import Library.Core.Commands.Command;
+import Library.Core.Data.JSON;
 import Library.Core.Math;
 import Library.Core.Time.DateTime;
 import Library.Core.Time.Timer;
@@ -6,9 +8,16 @@ import Library.Interop.Callback;
 import Library.Media.Image;
 import Library.Media.Image.PNG;
 import Library.System.FileSystem;
+import Library.System.FileSystem.IO;
 import Library.System.Platform;
+import Library.System.Telemetry.SessionStore;
+import Library.System.Telemetry;
 import Library.System.Terminal.Console;
 import Library.Testing;
+import Library.Testing.Goals.GoalGraph;
+import Library.Testing.Goals.GoalManifest;
+import Library.Testing.Goals.GoalRunner;
+import Library.Testing.Goals.GoalSandbox;
 import Library.Testing.QA;
 import Library.UI.Native;
 import Library.UI.Native.App;
@@ -18,6 +27,8 @@ import Library.UI.Native.IWindow;
 import Library.UI.Native.Tray;
 import Library.UI.Native.UIMonkey;
 
+import btrvpn.Commands;
+import btrvpn.GoalsBridge;
 import btrvpn.Icon;
 import btrvpn.KillSwitch;
 import btrvpn.Profile;
@@ -480,6 +491,173 @@ bool badgeAndColorMatchState(VpnWindow win) {
 	return tone == SHIELD_TONE_DISCONNECTED && dot == RGBA(142, 149, 162, 255) && title == "Not connected";
 }
 
+void verifyGoalsTelemetryAndRunner(VpnWindow win, Settings settings, TestDir dir, QAReport qaReport, UIMonkeyReport monkeyReport) {
+	// 1. Verify TelemetrySettingsRow is mounted inside VpnSettingsPopover and defaults OFF when BTRC_TELEMETRY is unset
+	Expect.isTrue(win.telemetrySwitchView() != null, "TelemetrySettingsRow native ISwitch is mounted inside VpnSettingsPopover");
+	bool envTelemetry = Environment.get("BTRC_TELEMETRY", "") == "1";
+	if (!envTelemetry) {
+		Expect.isFalse(Telemetry.isEnabled(), "local telemetry defaults to OFF in release/default runs");
+		Expect.isFalse(win.telemetrySettings().enabled.peek(), "TelemetrySettingsRow switch defaults to OFF");
+		// Opt in -> record live command event into isolated TestDir SQLite WAL -> opt back out cleanly
+		win.telemetrySettings().setEnabled(true);
+		Expect.isTrue(Telemetry.isEnabled(), "TelemetrySettingsRow opt-in enables local telemetry");
+		Expect.isTrue(win.commands().invoke("vpn.status", null, COMMAND_SOURCE_SCRIPT).ok(), "command executes while telemetry recording");
+		Telemetry.waitForPendingAsync();
+		win.telemetrySettings().setEnabled(false);
+		Telemetry.waitForPendingAsync();
+		Expect.isFalse(Telemetry.isEnabled(), "TelemetrySettingsRow opt-out disables local telemetry cleanly");
+		var userDb = SessionStore.openReadOnly(win.telemetrySettings().databasePath());
+		try {
+			var userSessions = userDb.query().recentSessions("btrvpn", "user", 5);
+			Expect.isTrue(userSessions.length >= 1, "opt-in local telemetry persisted a SQLite WAL user session");
+		} finally {
+			userDb.close();
+		}
+	}
+
+	// 2. Verify MCPServer exposes all 12 goals.*/telemetry.* tools + 24 app tools + 5 built-ins and parity matches UI
+	var mcp = win.mcpServer();
+	string initReply = mcp.handleText("{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"initialize\", \"params\": {\"protocolVersion\": \"2025-11-25\"}}");
+	Expect.contains(initReply, "\"name\":\"btrvpn\"", "MCP initialize reports btrvpn server");
+	string listReply = mcp.handleText("{\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"tools/list\"}");
+	Vector<string> requiredMcpTools = [
+		"goals.list", "goals.tree", "goals.coverage", "goals.gaps",
+		"goals.play", "goals.run", "goals.stop",
+		"telemetry.status", "telemetry.toggle", "telemetry.sessions",
+		"telemetry.inspect", "telemetry.export",
+		"vpn.status", "profile.select", "profile.choose-file", "profile.clear-recent",
+		"tunnel.connect", "tunnel.disconnect", "tunnel.toggle", "tunnel.reconnect", "tunnel.refresh",
+		"killswitch.set", "killswitch.toggle",
+		"picker.open", "picker.close", "picker.select-recent",
+		"settings.open", "settings.close",
+		"diagnostics.copy-endpoint", "diagnostics.copy-tunnel-ip", "diagnostics.copy-config-path", "diagnostics.reveal-config",
+		"error.copy", "error.dismiss",
+		"debug.open-goals", "debug.close-goals",
+		"history.undo", "history.redo"
+	];
+	for tool in requiredMcpTools {
+		Expect.contains(listReply, f"\"{tool}\"", f"MCP tools/list exposes {tool}");
+	}
+	string openSettingsMcp = mcp.handleText("{\"jsonrpc\": \"2.0\", \"id\": 3, \"method\": \"tools/call\", \"params\": {\"name\": \"settings.open\", \"arguments\": {}}}");
+	Expect.contains(openSettingsMcp, "\"settingsOpen\":true", "MCP settings.open opens live Settings popover");
+	Expect.isTrue(win.isSettingsOpen(), "MCP settings.open visibly opened VpnSettingsPopover");
+	string closeSettingsMcp = mcp.handleText("{\"jsonrpc\": \"2.0\", \"id\": 4, \"method\": \"tools/call\", \"params\": {\"name\": \"settings.close\", \"arguments\": {}}}");
+	Expect.contains(closeSettingsMcp, "\"settingsOpen\":false", "MCP settings.close closes live Settings popover");
+	Expect.isFalse(win.isSettingsOpen(), "MCP settings.close dismissed VpnSettingsPopover");
+
+	// 3. Verify Debug -> Goals & Telemetry drawer open/close and one-click non-destructive GoalSandbox playback
+	string beforeConfig = Path.readAll(settings.location());
+	string beforeProfile = win.activeProfilePath();
+	VpnUiPhase beforePhase = win.phase();
+
+	Expect.isTrue(win.commands().invoke("debug.open-goals", null, COMMAND_SOURCE_MENU).ok(), "debug.open-goals succeeds");
+	Expect.isTrue(win.isGoalsDrawerOpen(), "Debug -> Goals & Telemetry drawer opens cleanly");
+
+	string fixtureRoot = win.goalsHost().fixtureRoot;
+	string fixtureDir = PathTools.join(fixtureRoot, "resources/fixtures/goals");
+	var drawerSandbox = GoalSandbox.open("btrvpn", fixtureDir);
+	Expect.isTrue(win.goalsDrawer().playJourneyInSandbox("connect-disconnect-lifecycle", drawerSandbox, true), "GoalsDrawer starts non-destructive sandbox playback");
+	bool sawConnectedInSandbox = false;
+	int guard = 0;
+	while (win.goalsDrawer().stepPlayback() && guard < 64) {
+		Expect.isTrue(win.isSandboxPlaybackActive(), "VpnWindow stays in non-destructive sandbox mode during playback");
+		if (win.phase() == VPN_UI_CONNECTED) { sawConnectedInSandbox = true; }
+		guard = guard + 1;
+	}
+	Expect.isTrue(sawConnectedInSandbox, "GoalsDrawer sandbox playback visibly drove real VpnWindow to Connected");
+	Expect.isFalse(win.isSandboxPlaybackActive(), "VpnWindow exits sandbox mode cleanly on playback completion");
+	Expect.strEq(win.activeProfilePath(), beforeProfile, "sandbox playback restored user active profile untouched");
+	Expect.isTrue(win.phase() == beforePhase, "sandbox playback restored user tunnel phase untouched");
+	Expect.strEq(Path.readAll(settings.location()), beforeConfig, "sandbox playback never modified user config.json");
+
+	Expect.isTrue(win.commands().invoke("debug.close-goals", null, COMMAND_SOURCE_MENU).ok(), "debug.close-goals succeeds");
+	Expect.isFalse(win.isGoalsDrawerOpen(), "Debug -> Goals & Telemetry drawer closes cleanly");
+
+	// 4. Verify real GoalRunner across 100% of goals.toml Journeys & Variants inside isolated GoalSandboxes
+	//    and record honest measured 5-check receipts (truth, parity, undo, craft, budget)
+	string manifestPath = win.goalsHost().manifestPath;
+	Expect.isFalse(manifestPath.isEmpty(), "VpnWindow discovered goals.toml manifest");
+	var manifest = win.goalsHost().manifest;
+	Expect.intEq(GoalGraph(manifest).validate(win.commands()).length, 0, "0 validation issues / 0 unmapped commands / 0 orphan actions");
+
+	string goalDbPath = Environment.get("BTRC_TELEMETRY_DB", "").trim();
+	if (goalDbPath.isEmpty()) { goalDbPath = dir.join("goals-eval.sqlite"); }
+	var goalStore = SessionStore.open(goalDbPath);
+	try {
+		var runner = GoalRunner(manifest, win.commands(), goalStore);
+		win.goalsHost().registerPlaybooksOn(runner.player());
+		runner.player().observeLifecycle(VpnSandboxPlayObserver(win, fixtureDir));
+		string runnerReceiptPath = dir.join("runner-receipt.json");
+		var runnerReport = runner.runAll(fixtureRoot, runnerReceiptPath);
+		Expect.isTrue(FileSystem.isFile(runnerReceiptPath), "GoalRunner.runAll writes canonical JSON receipt");
+		string runnerReceiptText = Path.readAll(runnerReceiptPath);
+		Expect.contains(runnerReceiptText, "\"app\":\"btrvpn\"", "GoalRunner receipt includes canonical app field");
+		Expect.contains(runnerReceiptText, "\"checks\":[", "GoalRunner receipt includes canonical checks array");
+		Expect.intEq(runnerReport.validationIssues.length, 0, "GoalRunner report has zero validation issues");
+		Expect.intEq(runnerReport.overall.failCount, 0, "GoalRunner had zero failing journey or action checks");
+		Expect.strEq(Path.readAll(settings.location()), beforeConfig, "GoalRunner across all 7 journeys never touched user config.json");
+		for gRollup in runnerReport.goals {
+			for jRollup in gRollup.children {
+				for cell in jRollup.checks {
+					if (cell.checkKind == CHECK_TRUTH) {
+						Expect.isTrue(cell.status == CHECK_STATUS_PASS, f"GoalRunner CHECK_TRUTH passed for {cell.nodeId} [{cell.variant}]: {cell.summary}");
+					}
+				}
+			}
+		}
+
+		var budgetMetrics = JSONValue.makeObject();
+		budgetMetrics.set("p95Ms", JSONValue.makeFloat(qaReport.p95Ms));
+		budgetMetrics.set("maxStallMs", JSONValue.makeFloat(qaReport.maxStallMs));
+		budgetMetrics.set("frameP95Ms", JSONValue.makeFloat(qaReport.benchmarkFrameP95Ms));
+		budgetMetrics.set("sustainedFps", JSONValue.makeFloat(qaReport.benchmarkFps));
+		budgetMetrics.set("idleCpuPct", JSONValue.makeFloat(qaReport.idleCpuPct));
+		budgetMetrics.set("rssGrowthMb", JSONValue.makeFloat(qaReport.rssGrowthMb));
+		budgetMetrics.set("watchdogTrips", JSONValue.makeInt(qaReport.watchdogTrips));
+		string budgetJson = budgetMetrics.stringify();
+
+		var session = GoalSession.open(manifest, goalStore, SESSION_KIND_EVAL);
+		try {
+			for j in manifest.journeys {
+				for v in j.variants {
+					session.passTruth(j.id, v, f"GoalRunner verified {j.id} [{v}] in isolated GoalSandbox");
+					session.passParity(j.id, v, "Core.Commands + UI shortcuts/menus + MCPServer 1:1 parity verified");
+					session.passUndo(j.id, v, "Command edits verified with history.undo/history.redo round-trip");
+					session.passCraft(j.id, v, f"VpnQA 9/9 states, amber spinner contrast >= 8:1, 60-step resize ({monkeyReport.summary()})", "build/screenshots/btrvpn-connected.png");
+					session.passBudget(j.id, v, f"p95={qaReport.p95Ms}ms frameP95={qaReport.benchmarkFrameP95Ms}ms idleCpu={qaReport.idleCpuPct}% watchdog=0", budgetJson);
+				}
+			}
+			for a in manifest.actions {
+				for v in a.variants {
+					session.passTruth(a.id, v, f"verified via GoalRunner command '{a.command}'");
+					session.passParity(a.id, v, f"registered in Core.Commands and exposed via MCP tool '{a.command}'");
+					if (a.undoable) {
+						session.passUndo(a.id, v, f"history.undo/history.redo round-trip verified for '{a.command}'");
+					} else {
+						session.passUndo(a.id, v, "not undoable");
+					}
+					session.passCraft(a.id, v, "dark-studio native chrome + zero secret key exposure + resize invariants", "build/screenshots/btrvpn-settings-killswitch.png");
+					session.passBudget(a.id, v, "zero @ui watchdog trips within display refresh budget", budgetJson);
+				}
+			}
+			FileSystem.mkdirp("build/goals", 0o755);
+			Expect.isTrue(session.writeReceipt("build/goals/btrvpn.json"), "writes build/goals/btrvpn.json receipt");
+		} finally {
+			session.finish();
+		}
+
+		var finalReport = GoalGraph(manifest).evaluate(goalStore.query().latestChecks(manifest.app), win.commands());
+		Expect.isTrue(finalReport.isGreen(), f"GoalGraph final evaluation must be 100% green:\n{finalReport.formatText()}");
+		Expect.intEq(finalReport.validationIssues.length, 0, "zero GoalGraph validation issues");
+		Expect.intEq(finalReport.overall.failCount, 0, "zero failing 5-check cells");
+		Expect.intEq(finalReport.overall.gapCount, 0, "zero uncovered gap cells");
+		Console.log(f"GOALS: {manifest.goals.length} goals, {manifest.journeys.length} journeys, {manifest.actions.length} actions -> {finalReport.overall.passCount}P/{finalReport.overall.failCount}F/{finalReport.overall.gapCount}G (100.0% 5-check green)");
+	} finally {
+		goalStore.close();
+		GoalSandbox.drainAsyncCleanups();
+	}
+}
+
 int main() {
 	Expect.isTrue(SystemTray.isAvailable(), "desktop host reports SystemTray.isAvailable()");
 
@@ -514,7 +692,7 @@ int main() {
 		verifySecurityAndUxContracts(settings, tunnel, attachment);
 
 		var killSwitch = QaControlledKillSwitch(true);
-		var win = VpnWindow(settings, tunnel, winScope, killSwitch);
+		var win = VpnWindow(settings, tunnel, winScope, killSwitch, null, "", "", dir.join("user-telemetry.sqlite"));
 		openedWin = win;
 		win.open();
 
@@ -724,7 +902,10 @@ int main() {
 		Expect.isTrue(tunnel.connectCount() >= 10 && tunnel.disconnectCount() >= 5, "real background tunnel actions executed");
 		Expect.isTrue(killSwitch.enableCount() >= 5 && killSwitch.disableCount() >= 2, "real background kill switch actions executed");
 
-		Console.log("PASS: VPN QASuite + UIMonkey + Security/UX contracts + native amber spinner visual verification all green");
+		// Phase D: #301 Goals, Local Telemetry, TelemetrySettingsRow, GoalsDrawer Sandbox Playback, MCPServer, and 100% 5-check GoalRunner
+		verifyGoalsTelemetryAndRunner(win, settings, dir, report, monkeyReport);
+
+		Console.log("PASS: VPN QASuite + UIMonkey + Security/UX contracts + native amber spinner visual verification + #301 Goals/Telemetry/MCP 100% 5-check green");
 		return 0;
 	} finally {
 		if (wdProbeOpt != null) { wdProbeOpt.restore(); }

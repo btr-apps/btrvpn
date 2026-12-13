@@ -94,6 +94,15 @@ class Settings {
 		self.writeConfig(current.file, empty, current.killSwitch, current.connectedSinceEpoch);
 	}
 
+	public void restoreProfiles(string activeFile, Vector<string> recent) {
+		SettingsSnapshot current = self.load();
+		Vector<string> cleaned = [];
+		for item in recent {
+			if (!item.isEmpty() && !cleaned.contains(item) && cleaned.length < 5) { cleaned.push(item); }
+		}
+		self.writeConfig(activeFile, cleaned, current.killSwitch, current.connectedSinceEpoch);
+	}
+
 	public void setKillSwitch(bool enabled) {
 		SettingsSnapshot current = self.load();
 		if (current.killSwitch == enabled && FileSystem.isFile(self.path)) { return; }

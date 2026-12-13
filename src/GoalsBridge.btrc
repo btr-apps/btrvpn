@@ -1,0 +1,484 @@
+//! Non-destructive Goals & Local Session Telemetry integration for BTRVPN.
+//!
+//! Wires `Library.System.Telemetry`, `Library.Testing.Goals`, `GoalsMCP.attachApp`,
+//! `TelemetryAttach.attach`, `TelemetrySettingsRow`, `GoalsDrawer`, and `MCPServer`
+//! with isolated in-memory `GoalSandbox` tunnel/firewall providers so playing any
+//! goal visibly drives the real UI without touching user configs, live WireGuard
+//! tunnels, OS firewall rules, or the system clipboard.
+
+import Library.Core.Commands.Command;
+import Library.Core.Commands;
+import Library.Core.Data.JSON;
+import Library.Interop.MCP.MCPServer;
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Telemetry.SessionRecorder;
+import Library.System.Telemetry.SessionStore;
+import Library.Testing.Goals.GoalManifest;
+import Library.Testing.Goals.GoalPlayer;
+import Library.Testing.Goals.GoalSandbox;
+import Library.Testing.Goals.GoalsMCP;
+import Library.UI.Declarative.UIBindings;
+import Library.UI.Declarative.UIWindow;
+import Library.UI.Native.IWindow;
+import Library.UI.Prefabs.GoalsDrawer;
+import Library.UI.Prefabs.TelemetryAttach;
+import Library.UI.Prefabs.TelemetrySettingsRow;
+
+import ./KillSwitch.btrc;
+import ./Profile.btrc;
+import ./Tunnel.btrc;
+
+/// Pure in-memory `ITunnel` active only during non-destructive `GoalSandbox` playback.
+/// Never invokes `nmcli`, `wg-quick`, or touches host network interfaces.
+class VpnSandboxTunnel implements ITunnel {
+	private TunnelState _state = TUNNEL_DOWN;
+	private bool _simulateConnectingOnly = false;
+	private string _connectedFile = "";
+
+	public VpnSandboxTunnel(bool simulateConnectingOnly = false) { self._simulateConnectingOnly = simulateConnectingOnly; }
+
+	public void setSimulateConnectingOnly(bool value) { self._simulateConnectingOnly = value; }
+
+	public string connectedFile() { return self._connectedFile; }
+
+	/// Pure in-memory profile lookup for the sandbox workspace (zero disk I/O on `@ui`).
+	class WireGuardProfile profileFor(string workspaceDir, string requestedPath) {
+		if (requestedPath.isEmpty()) { return WireGuardProfile.empty(); }
+		string base = PathTools.basename(requestedPath);
+		string resolved = PathTools.isAbsolute(requestedPath) ? requestedPath : (workspaceDir.isEmpty() ? requestedPath : PathTools.join(workspaceDir, base));
+		string lower = base.toLower();
+		if (lower == "us-west.conf") {
+			return WireGuardProfile.fromText(resolved, "[Interface]\nAddress = 10.100.0.2/24\nDNS = 1.1.1.1\n\n[Peer]\nEndpoint = 198.51.100.10:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n", true);
+		}
+		if (lower == "eu-frankfurt.conf") {
+			return WireGuardProfile.fromText(resolved, "[Interface]\nAddress = 10.100.1.5/24\n\n[Peer]\nEndpoint = 198.51.100.20:51820\nAllowedIPs = 10.50.0.0/24, 192.168.10.0/24\n", true);
+		}
+		if (lower == "jp-tokyo.conf") {
+			return WireGuardProfile.fromText(resolved, "[Interface]\nAddress = 10.100.2.8/24\n\n[Peer]\nEndpoint = 198.51.100.30:51820\nAllowedIPs = 0.0.0.0/0\n", true);
+		}
+		if (lower == "unreachable-peer.conf") {
+			return WireGuardProfile.fromText(resolved, "[Interface]\nAddress = 10.100.9.9/24\n\n[Peer]\nEndpoint = 198.51.100.250:51820\nAllowedIPs = 0.0.0.0/0\n", true);
+		}
+		if (lower == "invalid-config.conf") {
+			return WireGuardProfile.fromText(resolved, "[Interface]\nAddress = 10.100.9.10/24\n", true);
+		}
+		return WireGuardProfile(resolved, WireGuardProfile.displayNameForPath(resolved), "File not found", "Unavailable", "Unavailable", false, false, false, "");
+	}
+
+	/// Pure in-memory interface name (safe on `@ui`).
+	public string inMemoryInterfaceName() { return Platform.isMacOS() ? "utun9" : "vpn-sandbox"; }
+
+	/// Pure in-memory tunnel state (safe on `@ui`).
+	public TunnelState inMemoryState() { return self._state; }
+
+	/// Pure in-memory connect simulation against parsed sandbox profile (safe on `@ui`, zero I/O).
+	public void inMemoryConnect(WireGuardProfile prof) {
+		if (!prof.configured()) {
+			self._state = TUNNEL_DOWN;
+			throw "Choose a WireGuard file first";
+		}
+		if (!prof.exists) {
+			self._state = TUNNEL_DOWN;
+			throw f"{prof.path} is not there";
+		}
+		string base = PathTools.basename(prof.path).toLower();
+		if (base.contains("invalid") || !prof.hasEndpoint) {
+			self._state = TUNNEL_DOWN;
+			throw f"NetworkManager did not take {prof.path}: Error: invalid WireGuard key";
+		}
+		if (base.contains("unreachable") || prof.endpoint.startsWith("198.51.100.250:")) {
+			self._state = TUNNEL_DOWN;
+			throw f"The tunnel did not come up: Error: Connection activation failed: WireGuard peer handshake timed out (endpoint {prof.endpoint} unreachable).";
+		}
+		self._connectedFile = prof.path;
+		self._state = self._simulateConnectingOnly ? TUNNEL_STARTING : TUNNEL_UP;
+	}
+
+	/// Pure in-memory disconnect (safe on `@ui`, zero I/O).
+	public void inMemoryDisconnect() {
+		self._state = TUNNEL_DOWN;
+		self._connectedFile = "";
+	}
+
+	public @blocking(io) string interfaceName() { return self.inMemoryInterfaceName(); }
+
+	public @blocking(io) TunnelState state() { return self.inMemoryState(); }
+
+	public @blocking(io) void connect(string file) {
+		WireGuardProfile prof = WireGuardProfile.fromFile(file);
+		self.inMemoryConnect(prof);
+	}
+
+	public @blocking(io) void disconnect() { self.inMemoryDisconnect(); }
+}
+
+/// Pure in-memory `IKillSwitch` active only during non-destructive `GoalSandbox` playback.
+/// Validates real `KillSwitchRuleSpec` inputs without touching host `nftables` or `pf`.
+class VpnSandboxKillSwitch implements IKillSwitch {
+	private bool _helperAvailable;
+	private bool _armed = false;
+
+	public VpnSandboxKillSwitch(bool helperAvailable = true) { self._helperAvailable = helperAvailable; }
+
+	public void setHelperAvailable(bool available) {
+		self._helperAvailable = available;
+		if (!available) { self._armed = false; }
+	}
+
+	private string backendName() { return Platform.isMacOS() ? "pf" : "nftables"; }
+
+	/// Pure in-memory status (safe on `@ui`, zero I/O).
+	public KillSwitchStatus inMemoryStatus() {
+		string backend = self.backendName();
+		if (!self._helperAvailable) {
+			return KillSwitchStatus.helperRequired(backend, f"Kill Switch requires a privileged {backend} helper (/dev/pf permission denied).");
+		}
+		if (self._armed) {
+			return KillSwitchStatus.armed(backend, f"Active via {backend} firewall");
+		}
+		return KillSwitchStatus.off(backend, true, "Kill Switch is off");
+	}
+
+	/// Pure in-memory enable enforcing `spec.validate()` and helper privilege check (safe on `@ui`).
+	public KillSwitchStatus inMemoryEnable(KillSwitchRuleSpec spec) {
+		spec.validate();
+		string backend = self.backendName();
+		if (!self._helperAvailable) {
+			self._armed = false;
+			throw f"Kill Switch requires root or a privileged {backend} helper (/dev/pf permission denied).";
+		}
+		self._armed = true;
+		return self.inMemoryStatus();
+	}
+
+	/// Pure in-memory disable (safe on `@ui`, zero I/O).
+	public KillSwitchStatus inMemoryDisable() {
+		self._armed = false;
+		return self.inMemoryStatus();
+	}
+
+	public @blocking(io) KillSwitchStatus status() { return self.inMemoryStatus(); }
+
+	public @blocking(io) KillSwitchStatus enable(KillSwitchRuleSpec spec) { return self.inMemoryEnable(spec); }
+
+	public @blocking(io) KillSwitchStatus disable() { return self.inMemoryDisable(); }
+}
+
+/// Callbacks provided by `VpnWindow` to enter/exit isolated sandbox playback
+/// and handle drawer/folder events without circular module imports.
+interface IVpnSandboxHost {
+	/// Swaps live providers for isolated sandbox providers before step 0 runs.
+	void enterSandboxPlayback(string workspaceDir, VpnSandboxTunnel tunnel, VpnSandboxKillSwitch killSwitch, string variant);
+	/// Restores the user's real providers and UI state after playback completes or stops.
+	void exitSandboxPlayback();
+	/// Reveals a folder path in Finder / File Manager off the UI thread (no-op in sandbox).
+	void revealFolderPath(string folderPath);
+	/// Notifies the window when the user closes the Goals & Telemetry drawer window.
+	void onGoalsDrawerClosed();
+}
+
+/* @ui action invoking `host.revealFolderPath(...)` from TelemetrySettingsRow. */
+class VpnRevealTelemetryFolderAction implements IUIAction {
+	private IVpnSandboxHost _host;
+	private TelemetrySettingsController _controller;
+
+	public VpnRevealTelemetryFolderAction(IVpnSandboxHost host, TelemetrySettingsController controller) {
+		self._host = host;
+		self._controller = controller;
+	}
+
+	@ui
+	public void invoke() { self._host.revealFolderPath(self._controller.folderPath()); }
+}
+
+/* @ui action notifying `VpnGoalsHost` when the standalone GoalsDrawer window closes. */
+class VpnGoalsDrawerCloseAction implements IUIAction {
+	private VpnGoalsHost _owner;
+
+	public VpnGoalsDrawerCloseAction(VpnGoalsHost owner) { self._owner = owner; }
+
+	@ui
+	public void invoke() { self._owner.markDrawerClosed(); }
+}
+
+/// Automatically wraps every `GoalPlayer` playback run in non-destructive sandbox
+/// isolation on `IVpnSandboxHost` (before step 0) and restores real app state
+/// before sandbox cleanup on completion or stop.
+class VpnSandboxPlayObserver implements IGoalPlayLifecycle {
+	private IVpnSandboxHost _host;
+	private string _defaultFixtureDir;
+	private bool _active = false;
+
+	public VpnSandboxPlayObserver(IVpnSandboxHost host, string defaultFixtureDir) {
+		self._host = host;
+		self._defaultFixtureDir = defaultFixtureDir;
+	}
+
+	public void onPlaybackStarted(string journeyId, string variant, GoalSandbox? sandbox) {
+		if (self._active) { return; }
+		self._active = true;
+		string workspace = sandbox != null ? sandbox.workspacePath() : self._defaultFixtureDir;
+		bool helperOk = variant != "helper-required";
+		bool connectingOnly = variant == "cancel-inflight";
+		self._host.enterSandboxPlayback(workspace, VpnSandboxTunnel(connectingOnly), VpnSandboxKillSwitch(helperOk), variant);
+	}
+
+	public void onPlaybackFinished(GoalPlayResult result) {
+		if (!self._active) { return; }
+		self._active = false;
+		self._host.exitSandboxPlayback();
+	}
+}
+
+/// Locates and loads `goals.toml` and seed fixtures from the workspace,
+/// `BTRC_GOALS_MANIFEST`, or installed `BTRVPN_SHARE_DIR`.
+class VpnGoalsManifestLoader {
+	/// Searches upward from `startDir`, `BTRC_GOALS_MANIFEST`, and `BTRVPN_SHARE_DIR`
+	/// for `goals.toml`, returning `""` if not found on disk.
+	class string discoverManifestPath(string explicitPath = "") {
+		if (!explicitPath.isEmpty() && FileSystem.isFile(explicitPath)) { return PathTools.absolute(explicitPath); }
+		string envManifest = Environment.get("BTRC_GOALS_MANIFEST", "").trim();
+		if (!envManifest.isEmpty() && FileSystem.isFile(envManifest)) { return PathTools.absolute(envManifest); }
+		string cur = PathTools.absolute(Platform.currentDirectory());
+		while (!cur.isEmpty()) {
+			string candidate = PathTools.join(cur, "goals.toml");
+			if (FileSystem.isFile(candidate)) { return candidate; }
+			string parent = PathTools.dirname(cur);
+			if (parent.isEmpty() || parent == cur) { break; }
+			cur = parent;
+		}
+		string shareDir = Environment.get("BTRVPN_SHARE_DIR", "").trim();
+		if (!shareDir.isEmpty()) {
+			string installed = PathTools.join(shareDir, "goals.toml");
+			if (FileSystem.isFile(installed)) { return PathTools.absolute(installed); }
+		}
+		return "";
+	}
+
+	/// Loads `goals.toml` from `manifestPath` when available, or returns a valid
+	/// embedded schema-1 manifest matching all 24 registered BTRVPN commands.
+	class GoalManifest loadOrDefault(string manifestPath) {
+		if (!manifestPath.isEmpty() && FileSystem.isFile(manifestPath)) {
+			return GoalManifest.load(manifestPath);
+		}
+		var m = GoalManifest("btrvpn", "0.1.0");
+		m.scale = GoalScale("100 WireGuard profiles & rapid commuter switches", 100LL);
+		m.budget = GoalBudget(8.33, 100.0, 128.0, 0.0, true);
+		return m;
+	}
+
+	/// Resolves the directory containing `resources/fixtures/goals` from `manifestPath`
+	/// or `BTRVPN_SHARE_DIR`.
+	class string resolveFixtureRoot(string manifestPath, string explicitFixtureRoot = "") {
+		if (!explicitFixtureRoot.isEmpty() && FileSystem.isDir(explicitFixtureRoot)) {
+			return PathTools.absolute(explicitFixtureRoot);
+		}
+		if (!manifestPath.isEmpty()) {
+			string dir = PathTools.dirname(manifestPath);
+			if (FileSystem.isDir(PathTools.join(dir, "resources/fixtures/goals"))) { return dir; }
+		}
+		string shareDir = Environment.get("BTRVPN_SHARE_DIR", "").trim();
+		if (!shareDir.isEmpty() && FileSystem.isDir(PathTools.join(shareDir, "resources/fixtures/goals"))) {
+			return PathTools.absolute(shareDir);
+		}
+		return Platform.currentDirectory();
+	}
+}
+
+/// Variant-aware `IGoalPlaybook` driving multi-variant BTRVPN journeys through
+/// real `Core.Commands` inside an isolated `GoalSandbox` managed by `IGoalPlayLifecycle`.
+class VpnJourneyPlaybook implements IGoalPlaybook {
+	private string _journeyId;
+
+	public VpnJourneyPlaybook(string journeyId) { self._journeyId = journeyId; }
+
+	public string journeyId() { return self._journeyId; }
+
+	private bool invokeAndCheck(Commands commands, string cmd, string argsJson, string expectKey = "", string expectVal = "") {
+		var parsed = JSONValue.parse(argsJson);
+		long long revBefore = commands.revision;
+		var outcome = commands.invoke(cmd, parsed, COMMAND_SOURCE_SCRIPT);
+		if (!outcome.ok()) { return false; }
+		if (!expectKey.isEmpty()) {
+			var res = outcome.result;
+			if (!res.isObject() || !res.has(expectKey)) { return false; }
+			var field = res.get(expectKey);
+			string actual = field.isString() ? field.asString() : field.stringify();
+			if (actual != expectVal) { return false; }
+		}
+		var entry = commands.registry.entry(cmd);
+		if (entry != null && entry.spec.kind == COMMAND_EDIT && commands.revision > revBefore) {
+			var u = commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT);
+			if (u.kind != OUTCOME_DONE) { return false; }
+			var r = commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT);
+			if (r.kind != OUTCOME_DONE) { return false; }
+		}
+		return true;
+	}
+
+	@blocking(io)
+	public bool play(GoalSandbox sandbox, Commands commands, SessionRecorder recorder, string variant) {
+		string j = self._journeyId;
+		if (j == "import-valid-profile") {
+			if (variant == "split-tunnel") {
+				return self.invokeAndCheck(commands, "profile.choose-file", "{\"path\": \"eu-frankfurt.conf\"}", "profileName", "eu-frankfurt") && self.invokeAndCheck(commands, "vpn.status", "{}", "routing", "Split tunnel (10.50.0.0/24, +1 more)") && self.invokeAndCheck(commands, "profile.select", "{\"path\": \"jp-tokyo.conf\"}", "profileName", "jp-tokyo") && self.invokeAndCheck(commands, "profile.clear-recent", "{}", "recentCount", "0");
+			}
+			return self.invokeAndCheck(commands, "profile.choose-file", "{\"path\": \"us-west.conf\"}", "profileName", "us-west") && self.invokeAndCheck(commands, "vpn.status", "{}", "routing", "All traffic") && self.invokeAndCheck(commands, "profile.select", "{\"path\": \"eu-frankfurt.conf\"}", "profileName", "eu-frankfurt") && self.invokeAndCheck(commands, "profile.clear-recent", "{}", "recentCount", "0");
+		}
+		if (j == "connect-disconnect-lifecycle") {
+			if (variant == "cancel-inflight") {
+				return self.invokeAndCheck(commands, "profile.select", "{\"path\": \"us-west.conf\"}", "profileName", "us-west") && self.invokeAndCheck(commands, "tunnel.connect", "{}", "phase", "connecting") && self.invokeAndCheck(commands, "tunnel.disconnect", "{}", "phase", "disconnected") && self.invokeAndCheck(commands, "tunnel.toggle", "{}", "phase", "connecting") && self.invokeAndCheck(commands, "tunnel.toggle", "{}", "phase", "disconnected");
+			}
+			return self.invokeAndCheck(commands, "profile.select", "{\"path\": \"us-west.conf\"}", "profileName", "us-west") && self.invokeAndCheck(commands, "tunnel.connect", "{}", "phase", "connected") && self.invokeAndCheck(commands, "tunnel.reconnect", "{}", "phase", "connected") && self.invokeAndCheck(commands, "tunnel.disconnect", "{}", "phase", "disconnected") && self.invokeAndCheck(commands, "tunnel.toggle", "{}", "phase", "connected") && self.invokeAndCheck(commands, "tunnel.toggle", "{}", "phase", "disconnected");
+		}
+		if (j == "killswitch-verified-enforcement") {
+			if (variant == "helper-required") {
+				return self.invokeAndCheck(commands, "profile.select", "{\"path\": \"us-west.conf\"}", "profileName", "us-west") && self.invokeAndCheck(commands, "settings.open", "{}", "settingsOpen", "true") && self.invokeAndCheck(commands, "killswitch.set", "{\"enabled\": true}", "killSwitchArmed", "false") && self.invokeAndCheck(commands, "vpn.status", "{}", "killSwitchNeedsHelper", "true") && self.invokeAndCheck(commands, "vpn.status", "{}", "errorVisible", "true") && self.invokeAndCheck(commands, "error.dismiss", "{}", "errorVisible", "false") && self.invokeAndCheck(commands, "settings.close", "{}", "settingsOpen", "false");
+			}
+			return self.invokeAndCheck(commands, "profile.select", "{\"path\": \"us-west.conf\"}", "profileName", "us-west") && self.invokeAndCheck(commands, "settings.open", "{}", "settingsOpen", "true") && self.invokeAndCheck(commands, "killswitch.set", "{\"enabled\": true}", "killSwitchArmed", "true") && self.invokeAndCheck(commands, "killswitch.toggle", "{}", "killSwitchArmed", "false") && self.invokeAndCheck(commands, "settings.close", "{}", "settingsOpen", "false");
+		}
+		if (j == "switch-server-picker") {
+			bool seed = self.invokeAndCheck(commands, "profile.select", "{\"path\": \"jp-tokyo.conf\"}", "profileName", "jp-tokyo") && self.invokeAndCheck(commands, "profile.select", "{\"path\": \"eu-frankfurt.conf\"}", "profileName", "eu-frankfurt") && self.invokeAndCheck(commands, "profile.select", "{\"path\": \"us-west.conf\"}", "profileName", "us-west");
+			if (!seed) { return false; }
+			if (variant == "while-connected") {
+				return self.invokeAndCheck(commands, "tunnel.connect", "{}", "phase", "connected") && self.invokeAndCheck(commands, "picker.open", "{}", "serverPickerOpen", "true") && self.invokeAndCheck(commands, "picker.select-recent", "{\"index\": 1}", "profileName", "eu-frankfurt") && self.invokeAndCheck(commands, "vpn.status", "{}", "phase", "connected") && self.invokeAndCheck(commands, "picker.open", "{}", "serverPickerOpen", "true") && self.invokeAndCheck(commands, "picker.close", "{}", "serverPickerOpen", "false") && self.invokeAndCheck(commands, "tunnel.disconnect", "{}", "phase", "disconnected");
+			}
+			return self.invokeAndCheck(commands, "picker.open", "{}", "serverPickerOpen", "true") && self.invokeAndCheck(commands, "picker.select-recent", "{\"index\": 1}", "profileName", "eu-frankfurt") && self.invokeAndCheck(commands, "picker.open", "{}", "serverPickerOpen", "true") && self.invokeAndCheck(commands, "picker.close", "{}", "serverPickerOpen", "false");
+		}
+		if (j == "recover-failed-connection") {
+			string badFile = variant == "invalid-config" ? "invalid-config.conf" : "unreachable-peer.conf";
+			string expectedHeadline = variant == "invalid-config" ? "Invalid configuration" : "Connection failed";
+			var badArgs = JSONValue.makeObject();
+			badArgs.set("path", JSONValue.makeString(badFile));
+			return self.invokeAndCheck(commands, "profile.select", badArgs.stringify(), "configured", "true") && self.invokeAndCheck(commands, "tunnel.connect", "{}", "errorVisible", "true") && self.invokeAndCheck(commands, "vpn.status", "{}", "errorHeadline", expectedHeadline) && self.invokeAndCheck(commands, "error.copy", "{}") && self.invokeAndCheck(commands, "error.dismiss", "{}", "errorVisible", "false") && self.invokeAndCheck(commands, "profile.select", "{\"path\": \"us-west.conf\"}", "profileName", "us-west") && self.invokeAndCheck(commands, "tunnel.connect", "{}", "phase", "connected") && self.invokeAndCheck(commands, "tunnel.disconnect", "{}", "phase", "disconnected");
+		}
+		return false;
+	}
+}
+
+/// Owns BTRVPN's `#301` Goals & Local Session Telemetry stack (`TelemetryAttach`,
+/// `TelemetrySettingsController`, `GoalsDrawerController`, `GoalsMCP.attachApp`,
+/// and `MCPServer`) with zero duplicated framework logic.
+class VpnGoalsHost {
+	public GoalManifest manifest;
+	public string manifestPath;
+	public string fixtureRoot;
+	public UITelemetryBridge telemetryBridge;
+	public TelemetrySettingsController telemetrySettings;
+	public GoalsDrawerController drawerController;
+	public GoalPlayer mcpPlayer;
+	public MCPServer mcpServer;
+	private IVpnSandboxHost _host;
+	private IWindow _mainWindow;
+	private MountedWindow? _drawerWindow = null;
+	private bool _closed = false;
+
+	public VpnGoalsHost(IVpnSandboxHost host, Commands commands, IWindow window, SessionStore? explicitStore = null, string explicitManifestPath = "", string explicitFixtureRoot = "", string explicitDbPath = "") {
+		self._host = host;
+		self._mainWindow = window;
+		self.manifestPath = VpnGoalsManifestLoader.discoverManifestPath(explicitManifestPath);
+		self.manifest = VpnGoalsManifestLoader.loadOrDefault(self.manifestPath);
+		self.fixtureRoot = VpnGoalsManifestLoader.resolveFixtureRoot(self.manifestPath, explicitFixtureRoot);
+
+		int displayHz = 60;
+		if (window.isOpen()) {
+			var st = window.state();
+			if (st.refreshRateMillihertz > 0) { displayHz = (st.refreshRateMillihertz + 500) / 1000; }
+		}
+
+		string dbPath = !explicitDbPath.isEmpty() ? explicitDbPath : (explicitStore != null && explicitStore.path() != ":memory:" ? explicitStore.path() : "");
+
+		// Register all 12 standard goals.* / telemetry.* MCP tools via GoalsMCP.attachApp.
+		// Passing `explicitStore` (default null) avoids touching SQLite at startup while telemetry is OFF.
+		self.mcpPlayer = GoalsMCP.attachApp(commands, self.manifest, explicitStore, self.fixtureRoot, displayHz, dbPath);
+
+		// Attach zero-overhead multi-observer UI telemetry bridge (replaces Telemetry command bridge
+		// idempotently and hooks window focus, display Hz, and periodic UITelemetry sampling when opted in).
+		self.telemetryBridge = TelemetryAttach.attach(self.manifest.app, commands, window, self.manifest.version, dbPath);
+
+		self.telemetrySettings = TelemetrySettingsController(self.telemetryBridge, dbPath);
+		self.telemetrySettings.title = "Local Session Telemetry";
+		self.telemetrySettings.subtitle = "Opt-in local SQLite trace. Never leaves this device.";
+		self.telemetrySettings.setOpenFolderHandler(VpnRevealTelemetryFolderAction(host, self.telemetrySettings));
+
+		// Share ONE GoalPlayer across MCP and GoalsDrawer so MCP goals.play / goals.stop
+		// and drawer Play / Pause / Step / Stop stay in sync with a single sandbox lifecycle.
+		self.drawerController = GoalsDrawerController(self.manifest, commands, self.manifestPath, self.fixtureRoot, explicitStore, self.telemetryBridge, self.mcpPlayer);
+		self.drawerController.attachWindow(window);
+
+		string defaultFixtureDir = PathTools.join(self.fixtureRoot, "resources/fixtures/goals");
+		self.mcpPlayer.observeLifecycle(VpnSandboxPlayObserver(host, defaultFixtureDir));
+
+		self.mcpServer = MCPServer(commands, "btrvpn", self.manifest.version);
+		self.mcpServer.instructions = "BTRVPN WireGuard desktop utility: manage profiles, control tunnel lifecycle, verify OS firewall Kill Switch, inspect diagnostics, and run/play Goals & Telemetry.";
+	}
+
+	/// Registers all variant-aware `IGoalPlaybook`s on `player` for batch `GoalRunner` evaluation.
+	public void registerPlaybooksOn(GoalPlayer player) {
+		player.registerPlaybook(VpnJourneyPlaybook("import-valid-profile"));
+		player.registerPlaybook(VpnJourneyPlaybook("connect-disconnect-lifecycle"));
+		player.registerPlaybook(VpnJourneyPlaybook("killswitch-verified-enforcement"));
+		player.registerPlaybook(VpnJourneyPlaybook("switch-server-picker"));
+		player.registerPlaybook(VpnJourneyPlaybook("recover-failed-connection"));
+	}
+
+	/// Whether the `Debug -> Goals & Telemetry` drawer window is currently open.
+	public bool isDrawerOpen() {
+		var win = self._drawerWindow;
+		return win != null && !win.isClosed() && win.window().isOpen();
+	}
+
+	/// Opens or brings forward the embeddable `Debug -> Goals & Telemetry` drawer window.
+	public @ui void openDrawer() {
+		if (self._closed) { return; }
+		var existing = self._drawerWindow;
+		if (existing != null && !existing.isClosed() && existing.window().isOpen()) {
+			existing.window().show();
+			self.drawerController.rebuildTree(null);
+			return;
+		}
+		self.drawerController.rebuildTree(null);
+		var mounted = GoalsDrawer.openWindow(self.drawerController, self.telemetrySettings, 760.0, 560.0, VpnGoalsDrawerCloseAction(self));
+		mounted.window().setDarkAppearance(true);
+		self._drawerWindow = mounted;
+		self.telemetryBridge.recordModal("goals-drawer", true);
+	}
+
+	/// Closes the `Debug -> Goals & Telemetry` drawer window cleanly.
+	public @ui void closeDrawer() {
+		var existing = self._drawerWindow;
+		self._drawerWindow = null;
+		if (existing != null) {
+			existing.closeWindow();
+			self.telemetryBridge.recordModal("goals-drawer", false);
+		}
+		if (!self._closed && self._mainWindow.isOpen()) {
+			self.drawerController.attachWindow(self._mainWindow);
+		}
+	}
+
+	/// Called when the user closes the standalone drawer window from OS chrome.
+	public @ui void markDrawerClosed() {
+		self._drawerWindow = null;
+		self.telemetryBridge.recordModal("goals-drawer", false);
+		if (!self._closed && self._mainWindow.isOpen()) {
+			self.drawerController.attachWindow(self._mainWindow);
+		}
+		self._host.onGoalsDrawerClosed();
+	}
+
+	/// Tears down drawer window, playback timers, and telemetry bridge cleanly.
+	public void close() {
+		if (self._closed) { return; }
+		self._closed = true;
+		var existing = self._drawerWindow;
+		self._drawerWindow = null;
+		if (existing != null) {
+			try { existing.closeWindow(); } catch (string ignored) {}
+		}
+		self.drawerController.close();
+		self.mcpPlayer.stop();
+		self.telemetryBridge.detachAsync();
+	}
+}

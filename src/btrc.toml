@@ -4,7 +4,9 @@ manifest-version = 1
 name = "btrvpn"
 exports = [
 	"Clipboard",
+	"Commands",
 	"Executable",
+	"GoalsBridge",
 	"Icon",
 	"KillSwitch",
 	"Profile",
