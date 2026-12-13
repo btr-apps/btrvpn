@@ -8,12 +8,12 @@ import Library.Testing;
 import Library.UI.Native.Tray;
 import Library.UI.Native.Tray.TrayModel;
 
-import vpn.Executable;
-import vpn.Icon;
-import vpn.KillSwitch;
-import vpn.Profile;
-import vpn.Settings;
-import vpn.Tunnel;
+import btrvpn.Executable;
+import btrvpn.Icon;
+import btrvpn.KillSwitch;
+import btrvpn.Profile;
+import btrvpn.Settings;
+import btrvpn.Tunnel;
 
 void testSettings() {
 	var directory = TestDir();
@@ -139,7 +139,7 @@ void testErrorNormalizationAndUptime() {
 	Expect.strEq(invalid.headline, "Invalid configuration", "classifies invalid config headline");
 	Expect.strEq(invalid.cause, "Invalid WireGuard key", "cleans and capitalizes cause");
 
-	var ksErr = WireGuardProfile.normalizeError("Kill Switch requires root or a privileged pf helper to load anchor com.btrc.vpn.killswitch (/dev/pf permission denied).");
+	var ksErr = WireGuardProfile.normalizeError("Kill Switch requires root or a privileged pf helper to load anchor com.btrapps.btrvpn.killswitch (/dev/pf permission denied).");
 	Expect.strEq(ksErr.headline, "Kill Switch unavailable", "classifies kill switch privilege error");
 
 	Expect.strEq(WireGuardProfile.formatUptime(-5LL), "00:00:00", "clamps negative uptime");
@@ -205,7 +205,7 @@ void testKillSwitchRulesAndHonestUiContract() {
 	// 2. Linux nftables ruleset generation (IPv4, IPv4+LAN, IPv6, strict lockdown)
 	var spec4 = KillSwitchRuleSpec("vpn", "203.0.113.10", 51820, false, false);
 	string nft4 = KillSwitchRuleGenerator.renderNftables(spec4);
-	Expect.contains(nft4, "table inet btrc_vpn_killswitch", "uses dedicated nftables table");
+	Expect.contains(nft4, "table inet btrvpn_killswitch", "uses dedicated nftables table");
 	Expect.contains(nft4, "type filter hook output priority 0; policy drop;", "drops non-VPN egress by default");
 	Expect.contains(nft4, "oifname \"lo\" accept", "permits loopback");
 	Expect.contains(nft4, "oifname \"vpn\" accept", "permits VPN tunnel interface");
@@ -229,7 +229,7 @@ void testKillSwitchRulesAndHonestUiContract() {
 
 	// Verifier rejects empty or permissive nftables output
 	Expect.isFalse(KillSwitchRuleGenerator.verifyNftablesOutput(""), "rejects empty nft output");
-	Expect.isFalse(KillSwitchRuleGenerator.verifyNftablesOutput("table inet btrc_vpn_killswitch { chain output { policy accept; } }"), "rejects permissive nft output");
+	Expect.isFalse(KillSwitchRuleGenerator.verifyNftablesOutput("table inet btrvpn_killswitch { chain output { policy accept; } }"), "rejects permissive nft output");
 
 	// Rejects malicious interface names
 	bool rejectedBadIface = false;
@@ -372,11 +372,11 @@ void testTunnelKeyHygieneAndPortability() {
 		Expect.contains(sanitized, "DNS = 1.1.1.1", "teardown config keeps DNS");
 		Expect.contains(sanitized, "AllowedIPs = 0.0.0.0/0", "teardown config keeps AllowedIPs");
 
-		// macOS never defaults to Linux /run/vpn or nmcli
+		// macOS never defaults to Linux /run/btrvpn or nmcli
 		string resolvedDir = TunnelSecretFile.resolveRuntimeDir();
 		Expect.isFalse(TunnelSecretFile.isUnsafeSharedRoot(resolvedDir), "resolved runtime dir is never a shared temp root");
 		if (Platform.isMacOS()) {
-			Expect.isFalse(resolvedDir.startsWith("/run/"), "macOS runtime dir never hardcodes /run/vpn");
+			Expect.isFalse(resolvedDir.startsWith("/run/"), "macOS runtime dir never hardcodes /run/btrvpn");
 			Expect.isTrue(Tunnel().activeBackend() != TUNNEL_BACKEND_NMCLI, "macOS never selects Linux nmcli backend");
 		}
 	} finally { dir.cleanup(); }
@@ -387,21 +387,21 @@ void testSiblingExecutableResolution() {
 	try {
 		string binDir = dir.join("app bin");
 		FileSystem.mkdirp(binDir, 0o700);
-		string fakeVpn = PathTools.join(binDir, "vpn");
-		string fakeTray = PathTools.join(binDir, "vpn-tray");
+		string fakeVpn = PathTools.join(binDir, "btrvpn");
+		string fakeTray = PathTools.join(binDir, "btrvpn-tray");
 		FileSystem.writeText(fakeVpn, "#!/bin/sh\n");
 		FileSystem.writeText(fakeTray, "#!/bin/sh\n");
 
 		string resolved = VpnExecutable.resolveSiblingVpn(fakeTray, "");
-		Expect.strEq(resolved, PathTools.absolute(fakeVpn), "resolves sibling vpn binary next to vpn-tray");
-		Expect.isTrue(PathTools.isAbsolute(resolved), "resolved sibling vpn binary is absolute");
+		Expect.strEq(resolved, PathTools.absolute(fakeVpn), "resolves sibling btrvpn binary next to btrvpn-tray");
+		Expect.isTrue(PathTools.isAbsolute(resolved), "resolved sibling btrvpn binary is absolute");
 
 		string pinnedDir = dir.join("pinned");
 		FileSystem.mkdirp(pinnedDir, 0o700);
-		string pinnedVpn = PathTools.join(pinnedDir, "vpn");
+		string pinnedVpn = PathTools.join(pinnedDir, "btrvpn");
 		FileSystem.writeText(pinnedVpn, "#!/bin/sh\n");
 		string pinnedResolved = VpnExecutable.resolveSiblingVpn(fakeTray, pinnedVpn);
-		Expect.strEq(pinnedResolved, PathTools.absolute(pinnedVpn), "honors explicit VPN_BIN store path pin");
+		Expect.strEq(pinnedResolved, PathTools.absolute(pinnedVpn), "honors explicit BTRVPN_BIN store path pin");
 
 		TrayCommand toggleCmd = VpnExecutable.trayCommand(resolved, "toggle");
 		Expect.strEq(toggleCmd.executable, resolved, "trayCommand preserves exact binary path containing spaces without shell quoting");

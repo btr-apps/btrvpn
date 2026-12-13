@@ -648,8 +648,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.killSwitch = killSwitch != null ? killSwitch : SystemKillSwitch();
 		self.actions = actions;
 
-		GUI.setAppName("VPN");
-		self.window = GUI.createWindow("VPN", 400.0, 316.0);
+		GUI.setAppName("BTRVPN");
+		self.window = GUI.createWindow("BTRVPN", 400.0, 316.0);
 		self.window.setMinimumContentSize(360.0, 296.0);
 		self.window.setDarkAppearance(true);
 		self.icons = ShieldIcons(self.window.state().backingScale);
@@ -2165,7 +2165,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 		var tunnelMenu = Menu("Tunnel").add((int)VPN_MENU_TUNNEL_PRIMARY, primaryLabel, canPrimary, false, primaryChord).add((int)VPN_MENU_TUNNEL_RECONNECT, "Reconnect", canReconnect).add((int)VPN_MENU_TUNNEL_KILL_SWITCH, "Kill Switch", true, ksArmed).add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true, false, KeyChord.parse("Primary+R")).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", self.profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_ADDRESS, "Copy Tunnel IP", self.profile.hasAddress).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", self.profile.configured()).add((int)VPN_MENU_TUNNEL_REVEAL_CONFIG, self.revealConfigLabel(), canReveal);
 
-		var bar = MenuBar("VPN").add(fileMenu).add(tunnelMenu);
+		var bar = MenuBar("BTRVPN").add(fileMenu).add(tunnelMenu);
 		var prior = self.menuBarReg;
 		self.menuBarReg = null;
 		if (prior != null) { prior.cancel(); }

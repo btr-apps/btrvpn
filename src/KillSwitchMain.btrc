@@ -4,7 +4,7 @@ import Library.System.Terminal.Console;
 
 import ./KillSwitch.btrc;
 
-string helperUsage() { return "vpn-killswitch status\n" + "vpn-killswitch enable --interface <iface> [--endpoint <ip>:<port>] [--allow-lan]\n" + "vpn-killswitch disable\n" + "vpn-killswitch print-rules --interface <iface> [--endpoint <ip>:<port>] [--allow-lan]"; }
+string helperUsage() { return "btrvpn-killswitch status\n" + "btrvpn-killswitch enable --interface <iface> [--endpoint <ip>:<port>] [--allow-lan]\n" + "btrvpn-killswitch disable\n" + "btrvpn-killswitch print-rules --interface <iface> [--endpoint <ip>:<port>] [--allow-lan]"; }
 
 // Parses strictly validated arguments for enable/print-rules.
 // Privileged execution NEVER performs DNS lookup or accepts raw firewall rule text.
@@ -54,7 +54,7 @@ int main(Vector<string> args) {
 				print("inactive");
 				return 3;
 			}
-			Console.error(f"vpn-killswitch: {st.detail}");
+			Console.error(f"btrvpn-killswitch: {st.detail}");
 			return 1;
 		}
 		if (cmd == "enable") {
@@ -69,7 +69,7 @@ int main(Vector<string> args) {
 				print("active");
 				return 0;
 			}
-			Console.error("vpn-killswitch: unsupported platform");
+			Console.error("btrvpn-killswitch: unsupported platform");
 			return 1;
 		}
 		if (cmd == "disable") {
@@ -83,7 +83,7 @@ int main(Vector<string> args) {
 				print("inactive");
 				return 0;
 			}
-			Console.error("vpn-killswitch: unsupported platform");
+			Console.error("btrvpn-killswitch: unsupported platform");
 			return 1;
 		}
 		if (cmd == "print-rules") {
@@ -98,7 +98,7 @@ int main(Vector<string> args) {
 		Console.error(helperUsage());
 		return 2;
 	} catch (string error) {
-		Console.error(f"vpn-killswitch: {error}");
+		Console.error(f"btrvpn-killswitch: {error}");
 		return 1;
 	}
 }

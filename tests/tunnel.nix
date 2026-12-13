@@ -2,7 +2,7 @@
 # module and an ordinary user who chooses a file and switches the tunnel.
 { pkgs, inputs }:
 (inputs.btrc.lib.vmTest pkgs) {
-  name = "vpn-tunnel";
+  name = "btrvpn-tunnel";
   root = ./..;
   testkit = "tests/testkit";
   scenario = ./Tunnel.btrc;
@@ -14,7 +14,7 @@
   };
   nodes.client = { lib, ... }: {
     imports = [ (import ../nix/module.nix { inherit inputs; }) ];
-    programs.vpn.enable = true;
+    programs.btrvpn.enable = true;
     networking.networkmanager.enable = true;
     networking.interfaces.eth1.ipv4.addresses = lib.mkForce [{ address = "10.55.1.2"; prefixLength = 24; }];
     security.polkit.enable = true;

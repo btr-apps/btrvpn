@@ -36,8 +36,8 @@ class TunnelSecretFile {
 	}
 
 	// Resolves a private per-user runtime directory for transient WireGuard staging files.
-	// Linux: $XDG_RUNTIME_DIR/vpn -> /run/vpn (root only) -> $XDG_STATE_HOME/vpn/runtime.
-	// macOS: $VPN_RUNTIME_DIR (if explicitly set) -> ~/Library/Caches/vpn/runtime (excluded from backups).
+	// Linux: $XDG_RUNTIME_DIR/btrvpn -> /run/btrvpn (root only) -> $XDG_STATE_HOME/btrvpn/runtime.
+	// macOS: $BTRVPN_RUNTIME_DIR (if explicitly set) -> ~/Library/Caches/btrvpn/runtime (excluded from backups).
 	class string resolveRuntimeDir(string overrideDir = "") {
 		if (!overrideDir.isEmpty()) {
 			if (!PathTools.isAbsolute(overrideDir) || TunnelSecretFile.isUnsafeSharedRoot(overrideDir)) {
@@ -45,34 +45,34 @@ class TunnelSecretFile {
 			}
 			return overrideDir;
 		}
-		string envRuntime = Environment.get("VPN_RUNTIME_DIR", "");
+		string envRuntime = Environment.get("BTRVPN_RUNTIME_DIR", "");
 		if (!envRuntime.isEmpty() && PathTools.isAbsolute(envRuntime) && !TunnelSecretFile.isUnsafeSharedRoot(envRuntime)) {
 			return envRuntime;
 		}
 		if (Platform.isLinux()) {
 			string xdg = Environment.get("XDG_RUNTIME_DIR", "");
 			if (!xdg.isEmpty() && PathTools.isAbsolute(xdg) && !TunnelSecretFile.isUnsafeSharedRoot(xdg)) {
-				return PathTools.join(xdg, "vpn");
+				return PathTools.join(xdg, "btrvpn");
 			}
 			if (Platform.isRoot()) {
-				return "/run/vpn";
+				return "/run/btrvpn";
 			}
 			var roots = ApplicationDirectories.resolveStandard();
 			if (roots.ok()) {
-				return PathTools.join(PathTools.join(roots.value().stateRoot(), "vpn"), "runtime");
+				return PathTools.join(PathTools.join(roots.value().stateRoot(), "btrvpn"), "runtime");
 			}
 			throw "Cannot resolve a private runtime directory (XDG_RUNTIME_DIR and HOME are unset)";
 		}
 		if (Platform.isApple()) {
 			var roots = ApplicationDirectories.resolveStandard();
 			if (roots.ok()) {
-				return PathTools.join(PathTools.join(roots.value().cacheRoot(), "vpn"), "runtime");
+				return PathTools.join(PathTools.join(roots.value().cacheRoot(), "btrvpn"), "runtime");
 			}
 			throw "Cannot resolve a private macOS runtime directory (HOME is unset)";
 		}
 		var fallback = ApplicationDirectories.resolveStandard();
 		if (fallback.ok()) {
-			return PathTools.join(PathTools.join(fallback.value().cacheRoot(), "vpn"), "runtime");
+			return PathTools.join(PathTools.join(fallback.value().cacheRoot(), "btrvpn"), "runtime");
 		}
 		throw "Cannot resolve a private runtime directory";
 	}
@@ -206,7 +206,7 @@ class Tunnel implements ITunnel {
 	}
 
 	private string nmcliExecutable() {
-		string pinned = Environment.get("VPN_NMCLI_BIN", "");
+		string pinned = Environment.get("BTRVPN_NMCLI_BIN", "");
 		if (!pinned.isEmpty() && FileSystem.isFile(pinned)) { return pinned; }
 		string? found = Process.findExecutable("nmcli");
 		return found != null ? found : "";

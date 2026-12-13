@@ -18,12 +18,12 @@ import Library.UI.Native.IWindow;
 import Library.UI.Native.Tray;
 import Library.UI.Native.UIMonkey;
 
-import vpn.Icon;
-import vpn.KillSwitch;
-import vpn.Profile;
-import vpn.Settings;
-import vpn.Tunnel;
-import vpn.Window;
+import btrvpn.Icon;
+import btrvpn.KillSwitch;
+import btrvpn.Profile;
+import btrvpn.Settings;
+import btrvpn.Tunnel;
+import btrvpn.Window;
 
 // Minimal host attachment allowing deterministic synchronous draining of GUI.post
 // and GUI.dispatchBackground completions on the real native UI executor.
@@ -317,7 +317,7 @@ void verifySecurityAndUxContracts(Settings settings, QaControlledTunnel tunnel, 
 		Expect.contains(unprivWin.killSwitchSubtitleText(), "Helper Required (Off)", "unprivileged settings shows Helper Required (Off)");
 		FileSystem.mkdirp("build/screenshots", 0o755);
 		Vector<GUICaptureLayer> unprivLayers = [];
-		savePngCapture("build/screenshots/vpn-killswitch-helper-required.png", GUI.capture(unprivWin.rootView(), unprivLayers));
+		savePngCapture("build/screenshots/btrvpn-killswitch-helper-required.png", GUI.capture(unprivWin.rootView(), unprivLayers));
 
 		// Toggling ON without privileges must surface exact error and remain OFF/unarmed
 		unprivWin.setKillSwitch(true);
@@ -381,7 +381,7 @@ void verifyVisualAmberSpinnerAndStates(VpnQaDriver driver) {
 	Image disconnImg = GUI.capture(win.rootView(), layers);
 	RGBA cornerPx = disconnImg.pixel(4, 4);
 	Expect.isTrue(cornerPx.red < 40 && cornerPx.green < 42 && cornerPx.blue < 48 && cornerPx.alpha == 255, "dark window root background renders cleanly");
-	savePngCapture("build/screenshots/vpn-disconnected.png", disconnImg);
+	savePngCapture("build/screenshots/btrvpn-disconnected.png", disconnImg);
 
 	// 2. Connecting state: verify native IProgressIndicator.setColor(amber) renders crisp amber spokes on dark Hero Card.
 	win.connect();
@@ -394,7 +394,7 @@ void verifyVisualAmberSpinnerAndStates(VpnQaDriver driver) {
 	double peakCr = peakAmberContrastInBox(connIngImg, w, sx - 4.0, sy - 4.0, sx + 20.0, sy + 20.0, RGBA(32, 35, 41, 255));
 	Expect.isTrue(amberCount >= 20, f"native amber IProgressIndicator must render crisp amber spokes on dark Hero Card (got {amberCount} pixels)");
 	Expect.isTrue(peakCr >= 8.0, f"native amber spinner peak contrast must be >= 8.0:1 (got {peakCr})");
-	savePngCapture("build/screenshots/vpn-connecting.png", connIngImg);
+	savePngCapture("build/screenshots/btrvpn-connecting.png", connIngImg);
 	Console.log(f"VISUAL: native amber IProgressIndicator verified: {amberCount} amber pixels, peak contrast {Math.roundDouble(peakCr * 10.0) / 10.0}:1");
 
 	// 3. Connected state: spinner stops and clears completely; green badge rendered.
@@ -405,13 +405,13 @@ void verifyVisualAmberSpinnerAndStates(VpnQaDriver driver) {
 	Image connectedImg = GUI.capture(win.rootView(), layers);
 	int ghostAmber = countAmberPixelsInBox(connectedImg, w, sx - 2.0, sy - 2.0, sx + 18.0, sy + 18.0);
 	Expect.intEq(ghostAmber, 0, "zero ghost amber pixels after spinner stops");
-	savePngCapture("build/screenshots/vpn-connected.png", connectedImg);
+	savePngCapture("build/screenshots/btrvpn-connected.png", connectedImg);
 
 	// 4. Server Picker Popover visual capture & Escape dismissal.
 	win.openServerPicker();
 	Expect.isTrue(win.isServerPickerOpen(), "server picker popover opens");
 	Image pickerImg = GUI.capture(win.rootView(), layers);
-	savePngCapture("build/screenshots/vpn-server-picker.png", pickerImg);
+	savePngCapture("build/screenshots/btrvpn-server-picker.png", pickerImg);
 	driver.gesture.pressEscape(win);
 	Expect.isFalse(win.isServerPickerOpen(), "Escape dismisses server picker popover");
 
@@ -423,7 +423,7 @@ void verifyVisualAmberSpinnerAndStates(VpnQaDriver driver) {
 	Expect.isTrue(win.isKillSwitchEnabled(), "verified kill switch reports armed");
 	Expect.strEq(win.killSwitchToggleText(), "ON", "verified kill switch shows ON");
 	Image settingsImg = GUI.capture(win.rootView(), layers);
-	savePngCapture("build/screenshots/vpn-settings-killswitch.png", settingsImg);
+	savePngCapture("build/screenshots/btrvpn-settings-killswitch.png", settingsImg);
 	driver.gesture.pressEscape(win);
 	Expect.isFalse(win.isSettingsOpen(), "Escape dismisses settings popover");
 
@@ -443,7 +443,7 @@ void verifyVisualAmberSpinnerAndStates(VpnQaDriver driver) {
 	Expect.isTrue(win.isErrorVisible(), "error banner shown after failed connect");
 	Expect.isTrue(win.nativeWindow().contentHeight() > heightBeforeError + 40.0, "window expands downward cleanly for error banner");
 	Image errorImg = GUI.capture(win.rootView(), layers);
-	savePngCapture("build/screenshots/vpn-error.png", errorImg);
+	savePngCapture("build/screenshots/btrvpn-error.png", errorImg);
 	driver.gesture.pressEscape(win);
 	Expect.isFalse(win.isErrorVisible(), "Escape dismisses error banner");
 	Expect.isTrue(Math.absDouble(win.nativeWindow().contentHeight() - heightBeforeError) < 1.0, "window height restores cleanly after dismissing error");
@@ -490,7 +490,7 @@ int main() {
 	settings.choose(pEuFrank);
 	settings.choose(pUsWest);
 
-	GUI.setAppName("VPN");
+	GUI.setAppName("BTRVPN");
 	GUI.initialize(256);
 	var hostScope = CallbackScope();
 	var winScope = CallbackScope();

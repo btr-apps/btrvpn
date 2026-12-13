@@ -29,7 +29,7 @@ class Settings {
 	class Settings standard() {
 		var roots = ApplicationDirectories.resolveStandard();
 		if (!roots.ok()) { throw "Cannot find the configuration directory"; }
-		return Settings(PathTools.join(roots.value().configRoot(), "vpn"));
+		return Settings(PathTools.join(roots.value().configRoot(), "btrvpn"));
 	}
 
 	public string location() { return self.path; }

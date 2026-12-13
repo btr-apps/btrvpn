@@ -201,11 +201,11 @@ class KillSwitchRuleSpec {
 
 // Pure OS firewall rule generator and active-ruleset output verifier for Linux (nftables) and macOS (pf).
 class KillSwitchRuleGenerator {
-	class string linuxTableName() { return "btrc_vpn_killswitch"; }
+	class string linuxTableName() { return "btrvpn_killswitch"; }
 
-	class string macosAnchorName() { return "com.btrc.vpn.killswitch"; }
+	class string macosAnchorName() { return "com.btrapps.btrvpn.killswitch"; }
 
-	// Generates an atomic, idempotent nftables ruleset in dedicated table `inet btrc_vpn_killswitch`.
+	// Generates an atomic, idempotent nftables ruleset in dedicated table `inet btrvpn_killswitch`.
 	// Drops all non-tunnel egress while allowing loopback, tunnel interface, active WireGuard endpoint UDP,
 	// and optionally RFC1918/link-local LAN subnets.
 	class string renderNftables(KillSwitchRuleSpec spec) {
@@ -240,7 +240,7 @@ class KillSwitchRuleGenerator {
 		return sb.toString();
 	}
 
-	// Generates a macOS pf anchor ruleset for `com.btrc.vpn.killswitch`.
+	// Generates a macOS pf anchor ruleset for `com.btrapps.btrvpn.killswitch`.
 	// Uses `pass quick` for loopback, tunnel interface, active endpoint UDP, and optional LAN,
 	// followed by `block drop out quick all` to block all non-VPN egress.
 	class string renderPf(KillSwitchRuleSpec spec) {
@@ -260,13 +260,13 @@ class KillSwitchRuleGenerator {
 		return sb.toString();
 	}
 
-	// Verifies `nft list table inet btrc_vpn_killswitch` output confirms an active drop policy.
+	// Verifies `nft list table inet btrvpn_killswitch` output confirms an active drop policy.
 	class bool verifyNftablesOutput(string output) {
 		if (output.isEmpty()) { return false; }
-		return output.contains("table inet btrc_vpn_killswitch") && output.contains("chain output") && output.contains("policy drop") && output.contains("oifname \"lo\" accept");
+		return output.contains("table inet btrvpn_killswitch") && output.contains("chain output") && output.contains("policy drop") && output.contains("oifname \"lo\" accept");
 	}
 
-	// Verifies `pfctl -a com.btrc.vpn.killswitch -sr` output confirms active egress blocking and loopback allow.
+	// Verifies `pfctl -a com.btrapps.btrvpn.killswitch -sr` output confirms active egress blocking and loopback allow.
 	class bool verifyPfOutput(string output) {
 		if (output.isEmpty()) { return false; }
 		bool hasDrop = output.contains("block drop out");
@@ -349,8 +349,8 @@ interface IKillSwitch {
 }
 
 // Real OS firewall Kill Switch provider:
-// - Linux: `nftables` table `inet btrc_vpn_killswitch` via root or root-owned privileged `vpn-killswitch` wrapper.
-// - macOS: `pf` anchor `com.btrc.vpn.killswitch` verified via `/sbin/pfctl -a com.btrc.vpn.killswitch -sr`.
+// - Linux: `nftables` table `inet btrvpn_killswitch` via root or root-owned privileged `btrvpn-killswitch` wrapper.
+// - macOS: `pf` anchor `com.btrapps.btrvpn.killswitch` verified via `/sbin/pfctl -a com.btrapps.btrvpn.killswitch -sr`.
 // Never fakes an armed state without live OS firewall rule verification.
 class SystemKillSwitch implements IKillSwitch {
 	public SystemKillSwitch() {}
@@ -377,29 +377,29 @@ class SystemKillSwitch implements IKillSwitch {
 	class string? resolveTrustedPfctl() { return SystemKillSwitch.resolveTrustedBinary(["/sbin/pfctl"]); }
 
 	class string? resolveLinuxHelper() {
-		string envHelper = Environment.get("VPN_KILLSWITCH_BIN", "");
+		string envHelper = Environment.get("BTRVPN_KILLSWITCH_BIN", "");
 		if (!envHelper.isEmpty() && SystemKillSwitch.isTrustedRootBinary(envHelper)) {
 			return envHelper;
 		}
 		return SystemKillSwitch.resolveTrustedBinary([
-			"/run/wrappers/bin/vpn-killswitch",
-			"/usr/local/libexec/vpn-killswitch",
-			"/usr/libexec/vpn-killswitch"
+			"/run/wrappers/bin/btrvpn-killswitch",
+			"/usr/local/libexec/btrvpn-killswitch",
+			"/usr/libexec/btrvpn-killswitch"
 		]);
 	}
 
 	class string? resolveMacOSHelper() {
-		string envHelper = Environment.get("VPN_KILLSWITCH_BIN", "");
+		string envHelper = Environment.get("BTRVPN_KILLSWITCH_BIN", "");
 		if (!envHelper.isEmpty() && SystemKillSwitch.isTrustedRootBinary(envHelper)) {
 			return envHelper;
 		}
 		return SystemKillSwitch.resolveTrustedBinary([
-			"/Library/PrivilegedHelperTools/com.btrc.vpn.killswitch",
-			"/usr/local/libexec/vpn-killswitch"
+			"/Library/PrivilegedHelperTools/com.btrapps.btrvpn.killswitch",
+			"/usr/local/libexec/btrvpn-killswitch"
 		]);
 	}
 
-	// Direct nftables status verification (used by root and by the privileged vpn-killswitch helper).
+	// Direct nftables status verification (used by root and by the privileged btrvpn-killswitch helper).
 	class KillSwitchStatus verifyNftablesDirect() {
 		string? nft = SystemKillSwitch.resolveTrustedNft();
 		if (nft == null) {
@@ -408,7 +408,7 @@ class SystemKillSwitch implements IKillSwitch {
 		ExecResult listed = ChildProcess.run(nft, ["list", "table", "inet", KillSwitchRuleGenerator.linuxTableName()], timeoutMilliseconds=10000);
 		if (listed.ok()) {
 			if (KillSwitchRuleGenerator.verifyNftablesOutput(listed.stdout())) {
-				return KillSwitchStatus.armed("nftables", "Active via nftables table inet btrc_vpn_killswitch");
+				return KillSwitchStatus.armed("nftables", "Active via nftables table inet btrvpn_killswitch");
 			}
 			return KillSwitchStatus.off("nftables", true, "nftables table exists without active drop policy");
 		}
@@ -418,12 +418,12 @@ class SystemKillSwitch implements IKillSwitch {
 			return KillSwitchStatus.off("nftables", true, "Kill Switch rules are not loaded");
 		}
 		if (errLower.contains("operation not permitted") || errLower.contains("permission denied")) {
-			return KillSwitchStatus.helperRequired("nftables", "Kill Switch requires CAP_NET_ADMIN or the privileged vpn-killswitch helper (NixOS: programs.vpn.enable = true).");
+			return KillSwitchStatus.helperRequired("nftables", "Kill Switch requires CAP_NET_ADMIN or the privileged btrvpn-killswitch helper (NixOS: programs.btrvpn.enable = true).");
 		}
-		return KillSwitchStatus.failed("nftables", Platform.isRoot(), err.isEmpty() ? "Unable to query nftables table inet btrc_vpn_killswitch" : err);
+		return KillSwitchStatus.failed("nftables", Platform.isRoot(), err.isEmpty() ? "Unable to query nftables table inet btrvpn_killswitch" : err);
 	}
 
-	// Direct nftables apply + verify (used by root and by the privileged vpn-killswitch helper).
+	// Direct nftables apply + verify (used by root and by the privileged btrvpn-killswitch helper).
 	class KillSwitchStatus enableNftablesDirect(KillSwitchRuleSpec spec) {
 		string rules = KillSwitchRuleGenerator.renderNftables(spec);
 		string? nft = SystemKillSwitch.resolveTrustedNft();
@@ -433,7 +433,7 @@ class SystemKillSwitch implements IKillSwitch {
 		ExecResult applied = ChildProcess.run(nft, ["-f", "-"], timeoutMilliseconds=10000, stdinData=rules);
 		if (!applied.ok()) {
 			string err = applied.stderr().trim();
-			if (err.isEmpty()) { err = "nft failed to apply table inet btrc_vpn_killswitch"; }
+			if (err.isEmpty()) { err = "nft failed to apply table inet btrvpn_killswitch"; }
 			throw f"Kill Switch failed to apply nftables rules: {err}";
 		}
 		KillSwitchStatus verified = SystemKillSwitch.verifyNftablesDirect();
@@ -443,7 +443,7 @@ class SystemKillSwitch implements IKillSwitch {
 		return verified;
 	}
 
-	// Direct nftables teardown (deletes ONLY table inet btrc_vpn_killswitch).
+	// Direct nftables teardown (deletes ONLY table inet btrvpn_killswitch).
 	class KillSwitchStatus disableNftablesDirect() {
 		string? nft = SystemKillSwitch.resolveTrustedNft();
 		if (nft == null) {
@@ -460,7 +460,7 @@ class SystemKillSwitch implements IKillSwitch {
 		return SystemKillSwitch.verifyNftablesDirect();
 	}
 
-	// Direct macOS pf status verification via `/sbin/pfctl -a com.btrc.vpn.killswitch -sr`.
+	// Direct macOS pf status verification via `/sbin/pfctl -a com.btrapps.btrvpn.killswitch -sr`.
 	class KillSwitchStatus verifyPfDirect() {
 		string? pfctl = SystemKillSwitch.resolveTrustedPfctl();
 		if (pfctl == null) {
@@ -469,19 +469,19 @@ class SystemKillSwitch implements IKillSwitch {
 		ExecResult listed = ChildProcess.run(pfctl, ["-a", KillSwitchRuleGenerator.macosAnchorName(), "-sr"], timeoutMilliseconds=10000);
 		if (listed.ok()) {
 			if (KillSwitchRuleGenerator.verifyPfOutput(listed.stdout())) {
-				return KillSwitchStatus.armed("pf", "Active via macOS pf anchor com.btrc.vpn.killswitch");
+				return KillSwitchStatus.armed("pf", "Active via macOS pf anchor com.btrapps.btrvpn.killswitch");
 			}
-			return KillSwitchStatus.off("pf", Platform.isRoot(), "pf anchor com.btrc.vpn.killswitch has no active kill switch rules");
+			return KillSwitchStatus.off("pf", Platform.isRoot(), "pf anchor com.btrapps.btrvpn.killswitch has no active kill switch rules");
 		}
 		string err = listed.stderr().trim();
 		string errLower = err.toLower();
 		if (errLower.contains("permission denied") || errLower.contains("operation not permitted") || errLower.contains("/dev/pf")) {
-			return KillSwitchStatus.helperRequired("pf", "Kill Switch requires root or a privileged pf helper to manage anchor com.btrc.vpn.killswitch (/dev/pf permission denied).");
+			return KillSwitchStatus.helperRequired("pf", "Kill Switch requires root or a privileged pf helper to manage anchor com.btrapps.btrvpn.killswitch (/dev/pf permission denied).");
 		}
-		return KillSwitchStatus.failed("pf", Platform.isRoot(), err.isEmpty() ? "Unable to inspect pf anchor com.btrc.vpn.killswitch" : err);
+		return KillSwitchStatus.failed("pf", Platform.isRoot(), err.isEmpty() ? "Unable to inspect pf anchor com.btrapps.btrvpn.killswitch" : err);
 	}
 
-	// Direct macOS pf apply + verify via `/sbin/pfctl -a com.btrc.vpn.killswitch -f -`.
+	// Direct macOS pf apply + verify via `/sbin/pfctl -a com.btrapps.btrvpn.killswitch -f -`.
 	class KillSwitchStatus enablePfDirect(KillSwitchRuleSpec spec) {
 		string rules = KillSwitchRuleGenerator.renderPf(spec);
 		string? pfctl = SystemKillSwitch.resolveTrustedPfctl();
@@ -491,19 +491,19 @@ class SystemKillSwitch implements IKillSwitch {
 		ExecResult loaded = ChildProcess.run(pfctl, ["-a", KillSwitchRuleGenerator.macosAnchorName(), "-f", "-"], timeoutMilliseconds=10000, stdinData=rules);
 		if (!loaded.ok()) {
 			string err = loaded.stderr().trim();
-			if (err.isEmpty()) { err = "pfctl failed to load anchor com.btrc.vpn.killswitch"; }
+			if (err.isEmpty()) { err = "pfctl failed to load anchor com.btrapps.btrvpn.killswitch"; }
 			throw f"Kill Switch requires root or a privileged pf helper: {err}";
 		}
 		// Ensure pf is enabled (pfctl -E returns non-zero only if unprivileged or broken).
 		ChildProcess.run(pfctl, ["-E"], timeoutMilliseconds=10000);
 		KillSwitchStatus verified = SystemKillSwitch.verifyPfDirect();
 		if (!verified.isArmed()) {
-			throw f"Kill Switch verification failed for pf anchor com.btrc.vpn.killswitch: {verified.detail}";
+			throw f"Kill Switch verification failed for pf anchor com.btrapps.btrvpn.killswitch: {verified.detail}";
 		}
 		return verified;
 	}
 
-	// Direct macOS pf teardown (flushes ONLY anchor com.btrc.vpn.killswitch).
+	// Direct macOS pf teardown (flushes ONLY anchor com.btrapps.btrvpn.killswitch).
 	class KillSwitchStatus disablePfDirect() {
 		string? pfctl = SystemKillSwitch.resolveTrustedPfctl();
 		if (pfctl == null) {
@@ -512,7 +512,7 @@ class SystemKillSwitch implements IKillSwitch {
 		ExecResult flushed = ChildProcess.run(pfctl, ["-a", KillSwitchRuleGenerator.macosAnchorName(), "-F", "all"], timeoutMilliseconds=10000);
 		if (!flushed.ok()) {
 			string err = flushed.stderr().trim();
-			throw f"Kill Switch failed to flush pf anchor com.btrc.vpn.killswitch: {err}";
+			throw f"Kill Switch failed to flush pf anchor com.btrapps.btrvpn.killswitch: {err}";
 		}
 		return SystemKillSwitch.verifyPfDirect();
 	}
@@ -557,7 +557,7 @@ class SystemKillSwitch implements IKillSwitch {
 			}
 			KillSwitchStatus probe = SystemKillSwitch.verifyNftablesDirect();
 			if (probe.isArmed()) { return probe; }
-			return KillSwitchStatus.helperRequired("nftables", "Kill Switch requires root or the privileged vpn-killswitch helper (NixOS: programs.vpn.enable = true).");
+			return KillSwitchStatus.helperRequired("nftables", "Kill Switch requires root or the privileged btrvpn-killswitch helper (NixOS: programs.btrvpn.enable = true).");
 		}
 		if (Platform.isMacOS()) {
 			string? helper = SystemKillSwitch.resolveMacOSHelper();
@@ -577,7 +577,7 @@ class SystemKillSwitch implements IKillSwitch {
 				ExecResult applied = ChildProcess.run(helper, self.helperEnableArgs(spec), timeoutMilliseconds=10000);
 				if (!applied.ok()) {
 					string err = applied.stderr().trim();
-					if (err.isEmpty()) { err = f"vpn-killswitch helper failed (exit {applied.code})"; }
+					if (err.isEmpty()) { err = f"btrvpn-killswitch helper failed (exit {applied.code})"; }
 					throw err;
 				}
 				KillSwitchStatus verified = self.statusViaHelper(helper, "nftables");
@@ -589,7 +589,7 @@ class SystemKillSwitch implements IKillSwitch {
 			if (Platform.isRoot()) {
 				return SystemKillSwitch.enableNftablesDirect(spec);
 			}
-			throw "Kill Switch requires root or the privileged vpn-killswitch helper (NixOS: programs.vpn.enable = true).";
+			throw "Kill Switch requires root or the privileged btrvpn-killswitch helper (NixOS: programs.btrvpn.enable = true).";
 		}
 		if (Platform.isMacOS()) {
 			string? helper = SystemKillSwitch.resolveMacOSHelper();
@@ -597,7 +597,7 @@ class SystemKillSwitch implements IKillSwitch {
 				ExecResult applied = ChildProcess.run(helper, self.helperEnableArgs(spec), timeoutMilliseconds=10000);
 				if (!applied.ok()) {
 					string err = applied.stderr().trim();
-					if (err.isEmpty()) { err = f"vpn-killswitch helper failed (exit {applied.code})"; }
+					if (err.isEmpty()) { err = f"btrvpn-killswitch helper failed (exit {applied.code})"; }
 					throw err;
 				}
 				KillSwitchStatus verified = self.statusViaHelper(helper, "pf");
@@ -609,7 +609,7 @@ class SystemKillSwitch implements IKillSwitch {
 			if (Platform.isRoot()) {
 				return SystemKillSwitch.enablePfDirect(spec);
 			}
-			throw "Kill Switch requires root or a privileged pf helper to load anchor com.btrc.vpn.killswitch (/dev/pf permission denied).";
+			throw "Kill Switch requires root or a privileged pf helper to load anchor com.btrapps.btrvpn.killswitch (/dev/pf permission denied).";
 		}
 		throw "OS firewall Kill Switch is unsupported on this platform.";
 	}
@@ -621,7 +621,7 @@ class SystemKillSwitch implements IKillSwitch {
 				ExecResult removed = ChildProcess.run(helper, ["disable"], timeoutMilliseconds=10000);
 				if (!removed.ok()) {
 					string err = removed.stderr().trim();
-					throw err.isEmpty() ? f"vpn-killswitch disable failed (exit {removed.code})" : err;
+					throw err.isEmpty() ? f"btrvpn-killswitch disable failed (exit {removed.code})" : err;
 				}
 				return self.statusViaHelper(helper, "nftables");
 			}
@@ -630,7 +630,7 @@ class SystemKillSwitch implements IKillSwitch {
 			}
 			KillSwitchStatus current = self.status();
 			if (!current.isArmed()) { return current; }
-			throw "Kill Switch requires root or the privileged vpn-killswitch helper to disable active rules.";
+			throw "Kill Switch requires root or the privileged btrvpn-killswitch helper to disable active rules.";
 		}
 		if (Platform.isMacOS()) {
 			string? helper = SystemKillSwitch.resolveMacOSHelper();
@@ -638,7 +638,7 @@ class SystemKillSwitch implements IKillSwitch {
 				ExecResult removed = ChildProcess.run(helper, ["disable"], timeoutMilliseconds=10000);
 				if (!removed.ok()) {
 					string err = removed.stderr().trim();
-					throw err.isEmpty() ? f"vpn-killswitch disable failed (exit {removed.code})" : err;
+					throw err.isEmpty() ? f"btrvpn-killswitch disable failed (exit {removed.code})" : err;
 				}
 				return self.statusViaHelper(helper, "pf");
 			}
@@ -647,7 +647,7 @@ class SystemKillSwitch implements IKillSwitch {
 			}
 			KillSwitchStatus current = self.status();
 			if (!current.isArmed()) { return current; }
-			throw "Kill Switch requires root or a privileged pf helper to flush anchor com.btrc.vpn.killswitch.";
+			throw "Kill Switch requires root or a privileged pf helper to flush anchor com.btrapps.btrvpn.killswitch.";
 		}
 		return KillSwitchStatus.helperRequired("unsupported", "OS firewall Kill Switch is unsupported on this platform.");
 	}

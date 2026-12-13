@@ -1,7 +1,7 @@
 { pkgs, inputs }:
 let
   tests = (inputs.btrc.lib.buildPackage pkgs) {
-    name = "vpn-tests";
+    name = "btrvpn-tests";
     src = (import ./lib/test-source.nix { inherit pkgs inputs; }) {
       root = ./..;
       fileset = pkgs.lib.fileset.unions [
@@ -9,12 +9,12 @@ let
       ];
     };
     programs = {
-      vpn-unit-tests = "tests/UnitTests.btrc";
-      vpn-qa = "tests/VpnQA.btrc";
+      btrvpn-unit-tests = "tests/UnitTests.btrc";
+      btrvpn-qa = "tests/VpnQA.btrc";
     };
     linkPlan = true;
   };
-in pkgs.runCommand "vpn-check" { } ''
-  ${tests}/bin/vpn-unit-tests
+in pkgs.runCommand "btrvpn-check" { } ''
+  ${tests}/bin/btrvpn-unit-tests
   touch $out
 ''

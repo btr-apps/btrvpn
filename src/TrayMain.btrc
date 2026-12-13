@@ -11,7 +11,7 @@ import ./Tunnel.btrc;
 
 // Companion menu bar / system tray status item for VPN.
 // Uses SystemTray.isAvailable() for portable headless/mobile degradation without #if guards,
-// and resolves the sibling `vpn` binary relative to the running executable (never unpinned PATH).
+// and resolves the sibling `btrvpn` binary relative to the running executable (never unpinned PATH).
 class VpnTrayStatus {
 	private Settings settings;
 	private ITunnel tunnel;
@@ -50,7 +50,7 @@ class VpnTrayStatus {
 			string vpnBin = VpnExecutable.resolveSiblingVpn();
 			TrayCommand toggleCmd = VpnExecutable.trayCommand(vpnBin, "toggle");
 			TrayCommand openCmd = VpnExecutable.trayCommand(vpnBin);
-			var statusTray = SystemTray("VPN").tip("VPN: Not connected").itemArgv("Toggle VPN", toggleCmd.executable, toggleCmd.args).itemArgv("Open VPN", openCmd.executable, openCmd.args).item("Quit", TraySignal.quit());
+			var statusTray = SystemTray("BTRVPN").tip("VPN: Not connected").itemArgv("Toggle VPN", toggleCmd.executable, toggleCmd.args).itemArgv("Open VPN", openCmd.executable, openCmd.args).item("Quit", TraySignal.quit());
 			string initialIcon = self.icons.trayPathFor(SHIELD_TONE_DISCONNECTED);
 			if (!initialIcon.isEmpty()) { statusTray.icon(initialIcon); }
 			statusTray.show();
@@ -115,7 +115,7 @@ int main(Vector<string> args) {
 		}
 		return 0;
 	} catch (string error) {
-		Console.error(f"vpn-tray: {error}");
+		Console.error(f"btrvpn-tray: {error}");
 		return 1;
 	}
 }

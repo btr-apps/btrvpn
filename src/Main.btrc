@@ -10,11 +10,11 @@ import ./Settings.btrc;
 import ./Tunnel.btrc;
 import ./Window.btrc;
 
-string usage() { return "vpn                the window\n" + "vpn status         connected, connecting or disconnected\n" + "vpn connect        bring the tunnel up from the chosen file\n" + "vpn disconnect     take it down\n" + "vpn toggle         the other of the two\n" + "vpn choose [FILE]  remember FILE as the WireGuard file; without FILE, ask with a file chooser\n" + "vpn killswitch [status|on|off]  inspect or toggle the OS firewall Kill Switch"; }
+string usage() { return "btrvpn                the window\n" + "btrvpn status         connected, connecting or disconnected\n" + "btrvpn connect        bring the tunnel up from the chosen file\n" + "btrvpn disconnect     take it down\n" + "btrvpn toggle         the other of the two\n" + "btrvpn choose [FILE]  remember FILE as the WireGuard file; without FILE, ask with a file chooser\n" + "btrvpn killswitch [status|on|off]  inspect or toggle the OS firewall Kill Switch"; }
 
 // The desktop's own file chooser. "" when it was closed without a choice.
 string ask() {
-	GUI.setAppName("VPN");
+	GUI.setAppName("BTRVPN");
 	GUI.initialize();
 	try {
 		Vector<FilePickerFilter> filters = [FilePickerFilter("WireGuard Configuration", ["conf"])];
@@ -26,7 +26,7 @@ string ask() {
 }
 
 void window(Settings settings, Tunnel tunnel, SystemKillSwitch killSwitch) {
-	GUI.setAppName("VPN");
+	GUI.setAppName("BTRVPN");
 	GUI.initialize();
 	var actions = CallbackScope();
 	VpnWindow? shown = null;
@@ -107,7 +107,7 @@ int main(Vector<string> args) {
 		else { Console.error(usage()); return 2; }
 		return 0;
 	} catch (string error) {
-		Console.error(f"vpn: {error}");
+		Console.error(f"btrvpn: {error}");
 		return 1;
 	}
 }

@@ -92,9 +92,9 @@ class ShieldIcons {
 		if (cacheDir.isEmpty()) { return; }
 		try {
 			if (FileSystem.mkdirp(cacheDir, 0o700) != 0) { return; }
-			string disconnectedFile = PathTools.join(cacheDir, "vpn-tray-disconnected-template.png");
-			string connectingFile = PathTools.join(cacheDir, "vpn-tray-connecting.png");
-			string connectedFile = PathTools.join(cacheDir, "vpn-tray-connected.png");
+			string disconnectedFile = PathTools.join(cacheDir, "btrvpn-tray-disconnected-template.png");
+			string connectingFile = PathTools.join(cacheDir, "btrvpn-tray-connecting.png");
+			string connectedFile = PathTools.join(cacheDir, "btrvpn-tray-connected.png");
 			if (ShieldIcons.writePng(disconnectedFile, ShieldIcons.rasterizeShield(36, RGBA(230, 234, 240, 255), RGBA(210, 214, 222, 255), true))) {
 				self.trayDisconnectedPath = disconnectedFile;
 			}
@@ -110,10 +110,10 @@ class ShieldIcons {
 	private class string cacheDirectory() {
 		var resolved = ApplicationDirectories.resolveStandard();
 		if (resolved.ok()) {
-			return PathTools.join(resolved.value().cacheRoot(), "vpn");
+			return PathTools.join(resolved.value().cacheRoot(), "btrvpn");
 		}
 		string runtime = Environment.get("XDG_RUNTIME_DIR", "");
-		if (!runtime.isEmpty()) { return PathTools.join(runtime, "vpn"); }
+		if (!runtime.isEmpty()) { return PathTools.join(runtime, "btrvpn"); }
 		return "";
 	}
 

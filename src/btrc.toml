@@ -1,7 +1,7 @@
 manifest-version = 1
 
 [package]
-name = "vpn"
+name = "btrvpn"
 exports = [
 	"Clipboard",
 	"Executable",

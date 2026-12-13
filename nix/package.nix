@@ -6,55 +6,55 @@ let
     fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "btrc" || file.name == "btrc.toml" || file.name == "btrc.lock") ../src;
   };
 in rec {
-  # Unwrapped privileged helper managing only the isolated nftables table `inet btrc_vpn_killswitch`.
+  # Unwrapped privileged helper managing only the isolated nftables table `inet btrvpn_killswitch`.
   # Built without a shell wrapper so NixOS `security.wrappers` can grant `cap_net_admin+ep` directly.
   killswitch = build {
-    name = "vpn-killswitch";
+    name = "btrvpn-killswitch";
     inherit src;
     programs = {
-      vpn-killswitch = "KillSwitchMain.btrc";
+      btrvpn-killswitch = "KillSwitchMain.btrc";
     };
     linkPlan = true;
   };
 
   # The desktop window, CLI, and tray status item. Wrappers pin exact Nix store paths for
-  # sibling `vpn`, `nmcli`, `nft`, Vulkan, and the NixOS `vpn-killswitch` security wrapper.
-  vpn = build {
-    name = "vpn";
+  # sibling `btrvpn`, `nmcli`, `nft`, Vulkan, and the NixOS `btrvpn-killswitch` security wrapper.
+  btrvpn = build {
+    name = "btrvpn";
     inherit src;
     programs = {
-      vpn = "Main.btrc";
-      vpn-tray = "TrayMain.btrc";
+      btrvpn = "Main.btrc";
+      btrvpn-tray = "TrayMain.btrc";
     };
     linkPlan = true;
     buildInputs = [ pkgs.gtk4 pkgs.wayland pkgs.libx11 ];
     postInstall = ''
-      wrapProgram "$out/bin/vpn" \
+      wrapProgram "$out/bin/btrvpn" \
         --prefix LD_LIBRARY_PATH : "${pkgs.vulkan-loader}/lib" \
         --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.networkmanager pkgs.nftables ]}" \
-        --set VPN_NMCLI_BIN "${pkgs.networkmanager}/bin/nmcli" \
-        --set VPN_KILLSWITCH_BIN "/run/wrappers/bin/vpn-killswitch"
-      wrapProgram "$out/bin/vpn-tray" \
+        --set BTRVPN_NMCLI_BIN "${pkgs.networkmanager}/bin/nmcli" \
+        --set BTRVPN_KILLSWITCH_BIN "/run/wrappers/bin/btrvpn-killswitch"
+      wrapProgram "$out/bin/btrvpn-tray" \
         --prefix LD_LIBRARY_PATH : "${pkgs.vulkan-loader}/lib" \
         --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.networkmanager pkgs.nftables ]}" \
-        --set VPN_BIN "$out/bin/vpn" \
-        --set VPN_NMCLI_BIN "${pkgs.networkmanager}/bin/nmcli" \
-        --set VPN_KILLSWITCH_BIN "/run/wrappers/bin/vpn-killswitch"
+        --set BTRVPN_BIN "$out/bin/btrvpn" \
+        --set BTRVPN_NMCLI_BIN "${pkgs.networkmanager}/bin/nmcli" \
+        --set BTRVPN_KILLSWITCH_BIN "/run/wrappers/bin/btrvpn-killswitch"
     '';
   };
 
   # The icon as Steam and other launchers that take no SVG want it.
-  icon = pkgs.runCommand "vpn-icon.png" { nativeBuildInputs = [ pkgs.librsvg ]; } ''
-    rsvg-convert --width 256 --height 256 ${../assets/icon.svg} --output $out
+  icon = pkgs.runCommand "btrvpn-icon.png" { nativeBuildInputs = [ pkgs.librsvg ]; } ''
+    rsvg-convert --width 256 --height 256 ${../resources/icon.svg} --output $out
   '';
 
   # Named after the program, so the desktop gives the window this name and icon.
   entry = pkgs.makeDesktopItem {
-    name = "vpn";
-    desktopName = "VPN";
+    name = "btrvpn";
+    desktopName = "BTRVPN";
     comment = "Connect to a WireGuard VPN";
-    exec = "${vpn}/bin/vpn";
-    icon = "${../assets/icon.svg}";
+    exec = "${btrvpn}/bin/btrvpn";
+    icon = "${../resources/icon.svg}";
     categories = [ "Network" ];
   };
 }
