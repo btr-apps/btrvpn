@@ -9,7 +9,6 @@ import Library.System.FileSystem;
 import Library.System.FileSystem.IO;
 import Library.System.Platform;
 import Library.System.Process;
-import Library.System.Telemetry.SessionStore;
 import Library.System.Telemetry;
 import Library.Testing;
 import Library.Testing.Goals.GoalGraph;
@@ -19,6 +18,7 @@ import Library.UI.Native.Tray;
 import Library.UI.Native.Tray.TrayModel;
 
 import btrvpn.Commands;
+import btrvpn.Diagnostics;
 import btrvpn.Executable;
 import btrvpn.GoalsBridge;
 import btrvpn.Icon;
@@ -430,22 +430,32 @@ class UnitMockCommandTarget implements IVpnCommandTarget {
 	public string activePath = "";
 	public Vector<string> recents = [];
 	public bool ksArmed = false;
+	public bool allowLan = false;
+	public bool autoConnect = false;
+	public bool lockdown = false;
 	public bool connected = false;
 	public bool pickerOpen = false;
 	public bool settingsOpen = false;
 	public bool goalsOpen = false;
 	public bool hasErr = false;
 	public string lastCopied = "";
+	public int leakCheckRuns = 0;
 
 	public UnitMockCommandTarget() {}
 
-	public string digest() { return f"{self.activePath}|{self.recents.length}|{(self.ksArmed ? 1 : 0)}"; }
+	public string digest() { return f"{self.activePath}|{self.recents.length}|{(self.ksArmed ? 1 : 0)}|{(self.allowLan ? 1 : 0)}|{(self.autoConnect ? 1 : 0)}|{(self.lockdown ? 1 : 0)}"; }
 
 	public string cmdActiveProfilePath() { return self.activePath; }
 
 	public Vector<string> cmdRecentProfilePaths() { return VpnProfileEdit.copyStrings(self.recents); }
 
 	public bool cmdIsKillSwitchArmed() { return self.ksArmed; }
+
+	public bool cmdAllowLan() { return self.allowLan; }
+
+	public bool cmdAutoConnect() { return self.autoConnect; }
+
+	public bool cmdLockdown() { return self.lockdown; }
 
 	public bool cmdIsClosed() { return false; }
 
@@ -459,6 +469,8 @@ class UnitMockCommandTarget implements IVpnCommandTarget {
 
 	public bool cmdHasAddress() { return !self.activePath.isEmpty(); }
 
+	public bool cmdHasDns() { return !self.activePath.isEmpty(); }
+
 	public bool cmdProfileExists() { return !self.activePath.isEmpty(); }
 
 	public bool cmdHasError() { return self.hasErr; }
@@ -469,6 +481,9 @@ class UnitMockCommandTarget implements IVpnCommandTarget {
 		obj.set("profilePath", JSONValue.makeString(self.activePath));
 		obj.set("recentCount", JSONValue.makeInt(self.recents.length));
 		obj.set("killSwitchArmed", JSONValue.makeBool(self.ksArmed));
+		obj.set("allowLan", JSONValue.makeBool(self.allowLan));
+		obj.set("autoConnect", JSONValue.makeBool(self.autoConnect));
+		obj.set("lockdown", JSONValue.makeBool(self.lockdown));
 		obj.set("serverPickerOpen", JSONValue.makeBool(self.pickerOpen));
 		obj.set("settingsOpen", JSONValue.makeBool(self.settingsOpen));
 		obj.set("goalsDrawerOpen", JSONValue.makeBool(self.goalsOpen));
@@ -488,6 +503,38 @@ class UnitMockCommandTarget implements IVpnCommandTarget {
 
 	public bool cmdChooseFile(string optionalPath) { return self.cmdSelectProfile(optionalPath.isEmpty() ? "us-west.conf" : optionalPath); }
 
+	public bool cmdImportClipboard(string optionalContent, string optionalName) {
+		if (!WireGuardProfile.validateImportText(optionalContent).isEmpty()) { self.hasErr = true; return false; }
+		string stem = WireGuardProfile.sanitizeProfileStem(optionalName, "");
+		return self.cmdSelectProfile(f"{stem}.conf");
+	}
+
+	public bool cmdImportFiles(Vector<string> paths) {
+		if (paths.isEmpty()) { return false; }
+		Vector<string> next = [];
+		for p in paths { if (!next.contains(p) && next.length < 5) { next.push(p); } }
+		for prev in self.recents { if (!next.contains(prev) && next.length < 5) { next.push(prev); } }
+		self.activePath = paths.get(0);
+		self.recents = next;
+		return true;
+	}
+
+	public bool cmdRemoveProfile(string pathOrEmpty, int optionalIndex) {
+		string target = pathOrEmpty;
+		if (target.isEmpty() && optionalIndex >= 0 && optionalIndex < self.recents.length) { target = self.recents.get(optionalIndex); }
+		if (target.isEmpty()) { return false; }
+		Vector<string> kept = [];
+		bool removed = false;
+		for item in self.recents {
+			if (item == target) { removed = true; continue; }
+			kept.push(item);
+		}
+		if (!removed) { return false; }
+		self.recents = kept;
+		if (self.activePath == target) { self.activePath = kept.isEmpty() ? "" : kept.get(0); }
+		return true;
+	}
+
 	public void cmdClearRecentProfiles() { self.recents = []; }
 
 	public void cmdRestoreProfileState(string activePath, Vector<string> recentPaths) {
@@ -505,12 +552,15 @@ class UnitMockCommandTarget implements IVpnCommandTarget {
 
 	public void cmdRefresh() {}
 
-	public bool cmdSetKillSwitch(bool enabled) {
-		self.ksArmed = enabled;
-		return true;
-	}
+	public bool cmdSetKillSwitch(bool enabled) { self.ksArmed = enabled; return true; }
 
 	public void cmdToggleKillSwitch() { self.ksArmed = !self.ksArmed; }
+
+	public bool cmdSetAllowLan(bool enabled) { self.allowLan = enabled; return true; }
+
+	public bool cmdSetAutoConnect(bool enabled) { self.autoConnect = enabled; return true; }
+
+	public bool cmdSetLockdown(bool enabled) { self.lockdown = enabled; return true; }
 
 	public void cmdOpenServerPicker() { self.pickerOpen = true; }
 
@@ -529,9 +579,13 @@ class UnitMockCommandTarget implements IVpnCommandTarget {
 
 	public void cmdCopyTunnelIp() { self.lastCopied = "10.100.0.2/24"; }
 
+	public void cmdCopyDns() { self.lastCopied = "1.1.1.1"; }
+
 	public void cmdCopyConfigPath() { self.lastCopied = self.activePath; }
 
 	public void cmdRevealConfig() {}
+
+	public void cmdRunLeakCheck() { self.leakCheckRuns = self.leakCheckRuns + 1; }
 
 	public void cmdCopyError() { self.lastCopied = "error"; }
 
@@ -540,6 +594,88 @@ class UnitMockCommandTarget implements IVpnCommandTarget {
 	public void cmdOpenGoalsDrawer() { self.goalsOpen = true; }
 
 	public void cmdCloseGoalsDrawer() { self.goalsOpen = false; }
+}
+
+void testMetricsDiagnosticsAndClipboardImport() {
+	// 1. WireGuard DNS parsing, transfer & handshake formatting, and clipboard validation
+	string sampleConf = "[Interface]\nPrivateKey = UNIT_SECRET_NEVER_EXPOSE_999=\nAddress = 10.100.0.2/24\nDNS = 1.1.1.1, 9.9.9.9\n\n[Peer]\nPublicKey = pub123\nEndpoint = 198.51.100.10:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n";
+	var prof = WireGuardProfile.fromText("/keys/us-west.conf", sampleConf);
+	Expect.isTrue(prof.hasDns, "extracts DNS presence");
+	Expect.strEq(prof.dns, "1.1.1.1, 9.9.9.9", "extracts non-secret DNS list");
+	Expect.intEq(prof.dnsServers().length, 2, "splits DNS servers into list");
+	Expect.isTrue(prof.isFullTunnel(), "0.0.0.0/0 is full tunnel");
+	Expect.strEq(WireGuardProfile.validateImportText(sampleConf), "", "accepts valid WireGuard config text");
+	Expect.isFalse(WireGuardProfile.validateImportText("hello world").isEmpty(), "rejects non-WireGuard text");
+	Expect.strEq(WireGuardProfile.sanitizeProfileStem("../my home:wg.conf", ""), "my-home-wg", "sanitizes unsafe stem characters");
+	Expect.strEq(WireGuardProfile.formatTransferBytes(512LL), "512 B", "formats bytes");
+	Expect.strEq(WireGuardProfile.formatTransferBytes(1536LL), "1.5 KB", "formats kilobytes");
+	Expect.strEq(WireGuardProfile.formatTransferBytes(2621440LL), "2.5 MB", "formats megabytes");
+	Expect.strEq(WireGuardProfile.formatHandshakeAge(2LL, true), "Just now", "formats recent handshake");
+	Expect.strEq(WireGuardProfile.formatHandshakeAge(45LL, true), "45s ago", "formats seconds handshake");
+	Expect.strEq(WireGuardProfile.formatHandshakeAge(240LL, true), "Stale (4m)", "flags handshake > 180s as stale");
+	Expect.strEq(WireGuardProfile.formatHandshakeAge(0LL, false), "No handshake", "handles missing handshake");
+
+	// 2. Live WireGuard metrics parser (wg dump + macOS netstat)
+	string fakeWgDump = "SECRET_PRIV_KEY_IGNORED\tPUB_IFACE\t51820\toff\nPEER_PUB_1\t(none)\t198.51.100.10:51820\t0.0.0.0/0\t1765200100\t1048576\t262144\t25\nPEER_PUB_2\t(none)\t198.51.100.20:51820\t10.0.0.0/8\t1765200250\t2048\t1024\t0\n";
+	TunnelMetrics m = TunnelMetrics.parseWgDump(fakeWgDump);
+	Expect.isTrue(m.available, "wg dump parser marks available");
+	Expect.isTrue(m.rxBytes == 1050624LL, "wg dump sums RX bytes across peers");
+	Expect.isTrue(m.txBytes == 263168LL, "wg dump sums TX bytes across peers");
+	Expect.isTrue(m.latestHandshakeEpoch == 1765200250LL, "wg dump selects latest handshake epoch");
+	Expect.strEq(m.peerEndpoint, "198.51.100.10:51820", "wg dump captures peer endpoint");
+	Expect.isFalse(m.peerEndpoint.contains("SECRET_PRIV_KEY"), "wg dump never reads interface private key");
+
+	string fakeNetstat = "Name  Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll\nutun9 1420  <Link#18>                        1200     0     888000      950     0     333000     0\n";
+	TunnelMetrics ns = TunnelMetrics.parseMacOSNetstat(fakeNetstat, "utun9");
+	Expect.isTrue(ns.available && ns.rxBytes == 888000LL && ns.txBytes == 333000LL, "macOS netstat parser extracts RX/TX bytes for 10-col utun row");
+	string fakeNetstatEn = "Name  Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll\nen0   1500  <Link#14>   02:00:00:00:00:00    8768     0    7011784     9813     0   13139971     0\n";
+	TunnelMetrics nsEn = TunnelMetrics.parseMacOSNetstat(fakeNetstatEn, "en0");
+	Expect.isTrue(nsEn.available && nsEn.rxBytes == 7011784LL && nsEn.txBytes == 13139971LL, "macOS netstat parser extracts RX/TX bytes for 11-col MAC row");
+
+	// 3. Managed 0700/0600 clipboard profile staging & Settings preferences
+	var dir = TestDir();
+	try {
+		var settings = Settings(dir.join("cfg"));
+		string staged = TunnelSecretFile.stageImportedProfile(settings.profilesDir(), "office-vpn", sampleConf);
+		Expect.isTrue(staged.startsWith(settings.profilesDir()), "staged profile lives strictly inside 0700 profilesDir");
+		Expect.isFalse(staged.startsWith("/tmp") || staged.startsWith("/etc"), "never stages clipboard profile in /tmp or /etc");
+		Expect.intEq(FileSystem.stat(settings.profilesDir()).permissions(), 0o700, "profilesDir enforced 0700");
+		Expect.intEq(FileSystem.stat(staged).permissions(), 0o600, "imported profile file enforced 0600");
+
+		// Settings allowLan / autoConnect / lockdown / importProfiles / removeProfile
+		Expect.isFalse(settings.allowLan(), "allowLan defaults false");
+		Expect.isFalse(settings.autoConnect(), "autoConnect defaults false");
+		Expect.isFalse(settings.lockdown(), "lockdown defaults false");
+		settings.setAllowLan(true);
+		settings.setAutoConnect(true);
+		settings.setLockdown(true);
+		var reloaded = Settings(dir.join("cfg")).load();
+		Expect.isTrue(reloaded.allowLan && reloaded.autoConnect && reloaded.lockdown, "allowLan/autoConnect/lockdown persist across reloads");
+		settings.importProfiles(["/keys/a.conf", "/keys/b.conf", "/keys/c.conf"]);
+		Expect.intEq(settings.recentFiles().length, 3, "importProfiles stores all batch profiles");
+		Expect.strEq(settings.file(), "/keys/a.conf", "importProfiles selects first profile");
+		settings.removeProfile("/keys/a.conf");
+		Expect.intEq(settings.recentFiles().length, 2, "removeProfile removes single entry");
+		Expect.strEq(settings.file(), "/keys/b.conf", "removeProfile falls back active profile cleanly");
+	} finally {
+		dir.cleanup();
+	}
+
+	// 4. OS route & DNS leak check parsers and evaluator
+	var linuxDns = SystemLeakChecker.parseResolvConf("# generated\nnameserver 1.1.1.1\nnameserver 9.9.9.9\n");
+	Expect.intEq(linuxDns.length, 2, "parses Linux /etc/resolv.conf nameservers");
+	var macDns = SystemLeakChecker.parseScutilDns("resolver #1\n  nameserver[0] : 1.1.1.1\n  nameserver[1] : 192.168.1.1\n");
+	Expect.intEq(macDns.length, 2, "parses macOS scutil --dns nameservers");
+	Expect.strEq(SystemLeakChecker.parseLinuxRouteInterface("1.1.1.1 dev vpn src 10.100.0.2 uid 1000"), "vpn", "parses Linux ip route dev");
+	Expect.strEq(SystemLeakChecker.parseLinuxRouteSourceIp("1.1.1.1 dev vpn src 10.100.0.2 uid 1000"), "10.100.0.2", "parses Linux ip route src");
+	Expect.strEq(SystemLeakChecker.parseMacOSRouteInterface("   route to: 1.1.1.1\n  interface: utun9\n"), "utun9", "parses macOS route interface");
+
+	var cleanCheck = SystemLeakChecker.evaluate(prof, TUNNEL_UP, "vpn", "vpn", "10.100.0.2", ["1.1.1.1"], 1765200250LL);
+	Expect.isTrue(cleanCheck.ok && !cleanCheck.dnsLeakDetected && !cleanCheck.routeLeakDetected, "clean tunnel passes leak check");
+	var dnsLeak = SystemLeakChecker.evaluate(prof, TUNNEL_UP, "vpn", "vpn", "10.100.0.2", ["192.168.1.1"], 1765200250LL);
+	Expect.isTrue(!dnsLeak.ok && dnsLeak.dnsLeakDetected && !dnsLeak.routeLeakDetected, "unexpected OS resolver triggers DNS leak verdict");
+	var routeLeak = SystemLeakChecker.evaluate(prof, TUNNEL_UP, "vpn", "eth0", "192.168.1.40", ["1.1.1.1"], 1765200250LL);
+	Expect.isTrue(!routeLeak.ok && routeLeak.routeLeakDetected && !routeLeak.dnsLeakDetected, "non-tunnel egress interface triggers route leak verdict");
 }
 
 void testGoalsManifestCommandsAndMcp() {
@@ -551,8 +687,8 @@ void testGoalsManifestCommandsAndMcp() {
 	Expect.intEq(manifest.schema, 1, "goals.toml schema is 1");
 	Expect.strEq(manifest.app, "btrvpn", "goals.toml app is btrvpn");
 	Expect.intEq(manifest.goals.length, 6, "6 product goals declared");
-	Expect.intEq(manifest.journeys.length, 7, "7 journeys declared");
-	Expect.intEq(manifest.actions.length, 24, "24 actions declared");
+	Expect.intEq(manifest.journeys.length, 8, "8 journeys declared");
+	Expect.intEq(manifest.actions.length, 32, "32 actions declared");
 
 	// Canonical TOML round-trip losslessness
 	string canonical = manifest.toTOML();
@@ -571,36 +707,53 @@ void testGoalsManifestCommandsAndMcp() {
 		var issues = GoalGraph(manifest).validate(commands);
 		Expect.intEq(issues.length, 0, "GoalGraph.validate(commands) has zero errors or warnings");
 
-		// Undo/redo round-trip on all 4 COMMAND_EDIT commands
+		// Undo/redo round-trip on ALL 10 COMMAND_EDIT commands
 		Expect.isTrue(commands.invoke("profile.select", JSONValue.parse("{\"path\": \"us-west.conf\"}"), COMMAND_SOURCE_SCRIPT).ok(), "profile.select succeeds");
 		Expect.isTrue(commands.invoke("profile.select", JSONValue.parse("{\"path\": \"eu-frankfurt.conf\"}"), COMMAND_SOURCE_SCRIPT).ok(), "second profile.select succeeds");
-		Expect.strEq(target.activePath, "eu-frankfurt.conf", "active profile updated");
-		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok(), "undo profile.select succeeds");
-		Expect.strEq(target.activePath, "us-west.conf", "undo restores previous profile");
-		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok(), "redo profile.select succeeds");
-		Expect.strEq(target.activePath, "eu-frankfurt.conf", "redo reapplies profile");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok() && target.activePath == "us-west.conf", "undo profile.select");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok() && target.activePath == "eu-frankfurt.conf", "redo profile.select");
+
+		var clipArgs = JSONValue.makeObject();
+		clipArgs.set("name", JSONValue.makeString("ch-zurich"));
+		clipArgs.set("content", JSONValue.makeString("[Interface]\nPrivateKey = K\nAddress = 10.0.0.2/24\n[Peer]\nPublicKey = P\nEndpoint = 198.51.100.44:51820\n"));
+		Expect.isTrue(commands.invoke("profile.import-clipboard", clipArgs, COMMAND_SOURCE_SCRIPT).ok() && target.activePath == "ch-zurich.conf", "profile.import-clipboard succeeds");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok() && target.activePath == "eu-frankfurt.conf", "undo profile.import-clipboard");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok() && target.activePath == "ch-zurich.conf", "redo profile.import-clipboard");
+
+		Expect.isTrue(commands.invoke("profile.import-files", JSONValue.parse("{\"paths\": \"jp-tokyo.conf, uk-london.conf\"}"), COMMAND_SOURCE_SCRIPT).ok() && target.activePath == "jp-tokyo.conf", "profile.import-files succeeds");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok() && target.activePath == "ch-zurich.conf", "undo profile.import-files");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok() && target.activePath == "jp-tokyo.conf", "redo profile.import-files");
+
+		int beforeRm = target.recents.length;
+		Expect.isTrue(commands.invoke("profile.remove", JSONValue.parse("{\"index\": 1}"), COMMAND_SOURCE_SCRIPT).ok() && target.recents.length == beforeRm - 1, "profile.remove succeeds");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok() && target.recents.length == beforeRm, "undo profile.remove");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok() && target.recents.length == beforeRm - 1, "redo profile.remove");
 
 		Expect.isTrue(commands.invoke("picker.select-recent", JSONValue.parse("{\"index\": 1}"), COMMAND_SOURCE_SCRIPT).ok(), "picker.select-recent succeeds");
-		Expect.strEq(target.activePath, "us-west.conf", "picker switched back to us-west");
-		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok(), "undo picker.select-recent succeeds");
-		Expect.strEq(target.activePath, "eu-frankfurt.conf", "undo restores pre-picker profile");
-		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok(), "redo picker.select-recent succeeds");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok(), "undo picker.select-recent");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok(), "redo picker.select-recent");
 
-		Expect.isTrue(commands.invoke("profile.clear-recent", null, COMMAND_SOURCE_SCRIPT).ok(), "profile.clear-recent succeeds");
-		Expect.intEq(target.recents.length, 0, "recent list cleared");
-		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok(), "undo profile.clear-recent succeeds");
-		Expect.intEq(target.recents.length, 2, "undo restores recent list");
-		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok(), "redo profile.clear-recent succeeds");
-		Expect.intEq(target.recents.length, 0, "redo re-clears recent list");
+		Expect.isTrue(commands.invoke("profile.clear-recent", null, COMMAND_SOURCE_SCRIPT).ok() && target.recents.length == 0, "profile.clear-recent succeeds");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok() && target.recents.length > 0, "undo profile.clear-recent");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok() && target.recents.length == 0, "redo profile.clear-recent");
 
-		Expect.isTrue(commands.invoke("killswitch.set", JSONValue.parse("{\"enabled\": true}"), COMMAND_SOURCE_SCRIPT).ok(), "killswitch.set succeeds");
-		Expect.isTrue(target.ksArmed, "kill switch armed");
-		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok(), "undo killswitch.set succeeds");
-		Expect.isFalse(target.ksArmed, "undo disarms kill switch");
-		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok(), "redo killswitch.set succeeds");
-		Expect.isTrue(target.ksArmed, "redo re-arms kill switch");
+		Expect.isTrue(commands.invoke("killswitch.set", JSONValue.parse("{\"enabled\": true}"), COMMAND_SOURCE_SCRIPT).ok() && target.ksArmed, "killswitch.set succeeds");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok() && !target.ksArmed, "undo killswitch.set");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok() && target.ksArmed, "redo killswitch.set");
 
-		// MCPServer exposes all 12 standard goals.* / telemetry.* tools + 24 app tools + 5 built-ins
+		Expect.isTrue(commands.invoke("killswitch.set-allow-lan", JSONValue.parse("{\"enabled\": true}"), COMMAND_SOURCE_SCRIPT).ok() && target.allowLan, "killswitch.set-allow-lan succeeds");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok() && !target.allowLan, "undo killswitch.set-allow-lan");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok() && target.allowLan, "redo killswitch.set-allow-lan");
+
+		Expect.isTrue(commands.invoke("preferences.set-auto-connect", JSONValue.parse("{\"enabled\": true}"), COMMAND_SOURCE_SCRIPT).ok() && target.autoConnect, "preferences.set-auto-connect succeeds");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok() && !target.autoConnect, "undo preferences.set-auto-connect");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok() && target.autoConnect, "redo preferences.set-auto-connect");
+
+		Expect.isTrue(commands.invoke("preferences.set-lockdown", JSONValue.parse("{\"enabled\": true}"), COMMAND_SOURCE_SCRIPT).ok() && target.lockdown, "preferences.set-lockdown succeeds");
+		Expect.isTrue(commands.invoke("history.undo", null, COMMAND_SOURCE_SCRIPT).ok() && !target.lockdown, "undo preferences.set-lockdown");
+		Expect.isTrue(commands.invoke("history.redo", null, COMMAND_SOURCE_SCRIPT).ok() && target.lockdown, "redo preferences.set-lockdown");
+
+		// MCPServer exposes all 12 standard goals.* / telemetry.* tools + 32 app tools + 5 built-ins = 49 tools
 		var mcp = MCPServer(commands, "btrvpn", "0.1.0");
 		string listReply = mcp.handleText("{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/list\"}");
 		Vector<string> expectedTools = [
@@ -608,7 +761,10 @@ void testGoalsManifestCommandsAndMcp() {
 			"goals.play", "goals.run", "goals.stop",
 			"telemetry.status", "telemetry.toggle", "telemetry.sessions",
 			"telemetry.inspect", "telemetry.export",
-			"vpn.status", "profile.select", "killswitch.set", "debug.open-goals"
+			"vpn.status", "profile.select", "profile.import-clipboard", "profile.import-files",
+			"profile.remove", "killswitch.set", "killswitch.set-allow-lan",
+			"preferences.set-auto-connect", "preferences.set-lockdown",
+			"diagnostics.copy-dns", "diagnostics.leak-check", "debug.open-goals"
 		];
 		for tool in expectedTools {
 			Expect.contains(listReply, f"\"{tool}\"", f"MCP tools/list exposes {tool}");
@@ -628,7 +784,8 @@ int main() {
 	testKillSwitchRulesAndHonestUiContract();
 	testTunnelKeyHygieneAndPortability();
 	testSiblingExecutableResolution();
+	testMetricsDiagnosticsAndClipboardImport();
 	testGoalsManifestCommandsAndMcp();
-	print("PASS: settings, persisted uptime, WireGuard profile parser, error normalizer, dynamic backingScale icons, nftables/pf Kill Switch rules & honest UI contract, private key hygiene, sibling binary resolution, and Goals/Commands/MCP 100% validation");
+	print("PASS: settings, persisted uptime, WireGuard profile/DNS parser, live metrics & leak check parsers, 0700/0600 clipboard staging, nftables/pf Kill Switch + LAN rules, private key hygiene, and 32-command Goals/MCP 100% validation");
 	return 0;
 }

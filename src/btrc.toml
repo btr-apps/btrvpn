@@ -5,6 +5,7 @@ name = "btrvpn"
 exports = [
 	"Clipboard",
 	"Commands",
+	"Diagnostics",
 	"Executable",
 	"GoalsBridge",
 	"Icon",
@@ -12,5 +13,10 @@ exports = [
 	"Profile",
 	"Settings",
 	"Tunnel",
+	"VpnPopovers",
+	"VpnSession",
+	"VpnState",
+	"VpnViews",
+	"VpnWorkers",
 	"Window"
 ]

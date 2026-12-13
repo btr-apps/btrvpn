@@ -9,18 +9,24 @@ class SettingsSnapshot {
 	public Vector<string> recentFiles;
 	public bool killSwitch;
 	public long long connectedSinceEpoch;
+	public bool allowLan;
+	public bool autoConnect;
+	public bool lockdown;
 
-	public SettingsSnapshot(string file, Vector<string> recentFiles, bool killSwitch, long long connectedSinceEpoch = 0LL) {
+	public SettingsSnapshot(string file, Vector<string> recentFiles, bool killSwitch, long long connectedSinceEpoch = 0LL, bool allowLan = false, bool autoConnect = false, bool lockdown = false) {
 		self.file = file;
 		self.recentFiles = recentFiles;
 		self.killSwitch = killSwitch;
 		self.connectedSinceEpoch = connectedSinceEpoch;
+		self.allowLan = allowLan;
+		self.autoConnect = autoConnect;
+		self.lockdown = lockdown;
 	}
 }
 
 // What the app remembers: the active WireGuard file, up to 5 recently used profiles,
-// the Kill Switch preference, and the wall-clock connection start timestamp (UTC Unix seconds).
-// Each .conf file stays where its owner keeps it; keys are never copied here.
+// Kill Switch & Allow LAN preferences, Auto-Connect & Lockdown preferences, and
+// wall-clock connection start timestamp (UTC Unix seconds). Keys are never copied here.
 class Settings {
 	private string path;
 
@@ -34,12 +40,15 @@ class Settings {
 
 	public string location() { return self.path; }
 
-	// Reads file, recentFiles, killSwitch, and connectedSinceEpoch from config.json in one pass.
+	// Owner-only 0700 directory for profiles imported from clipboard (never /tmp or /etc).
+	public string profilesDir() { return PathTools.join(PathTools.dirname(self.path), "profiles"); }
+
+	// Reads all persisted preferences from config.json in one pass.
 	public SettingsSnapshot load() {
 		Vector<string> recent = [];
-		if (!FileSystem.isFile(self.path)) { return SettingsSnapshot("", recent, false, 0LL); }
+		if (!FileSystem.isFile(self.path)) { return SettingsSnapshot("", recent, false, 0LL, false, false, false); }
 		JSONValue stored = Path.readJSON(self.path);
-		if (stored.isError() || !stored.isObject()) { return SettingsSnapshot("", recent, false, 0LL); }
+		if (stored.isError() || !stored.isObject()) { return SettingsSnapshot("", recent, false, 0LL, false, false, false); }
 		string active = "";
 		if (stored.has("file") && stored.get("file").isString()) {
 			active = stored.get("file").asString();
@@ -55,16 +64,16 @@ class Settings {
 		} else if (!active.isEmpty()) {
 			recent.push(active);
 		}
-		bool ks = false;
-		if (stored.has("killSwitch") && stored.get("killSwitch").isBool()) {
-			ks = stored.get("killSwitch").asBool();
-		}
+		bool ks = stored.has("killSwitch") && stored.get("killSwitch").isBool() ? stored.get("killSwitch").asBool() : false;
+		bool allowLan = stored.has("allowLan") && stored.get("allowLan").isBool() ? stored.get("allowLan").asBool() : false;
+		bool autoConnect = stored.has("autoConnect") && stored.get("autoConnect").isBool() ? stored.get("autoConnect").asBool() : false;
+		bool lockdown = stored.has("lockdown") && stored.get("lockdown").isBool() ? stored.get("lockdown").asBool() : false;
 		long long connectedSince = 0LL;
 		if (stored.has("connectedSince") && stored.get("connectedSince").isNumber()) {
 			double rawTs = stored.get("connectedSince").asFloat();
 			if (rawTs > 0.0) { connectedSince = (long long)Math.floorDouble(rawTs); }
 		}
-		return SettingsSnapshot(active, recent, ks, connectedSince);
+		return SettingsSnapshot(active, recent, ks, connectedSince, allowLan, autoConnect, lockdown);
 	}
 
 	public string file() { return self.load().file; }
@@ -73,6 +82,12 @@ class Settings {
 	public Vector<string> recentFiles() { return self.load().recentFiles; }
 
 	public bool killSwitch() { return self.load().killSwitch; }
+
+	public bool allowLan() { return self.load().allowLan; }
+
+	public bool autoConnect() { return self.load().autoConnect; }
+
+	public bool lockdown() { return self.load().lockdown; }
 
 	public long long connectedSince() { return self.load().connectedSinceEpoch; }
 
@@ -84,14 +99,48 @@ class Settings {
 		for item in current.recentFiles {
 			if (item != absPath && nextRecent.length < 5) { nextRecent.push(item); }
 		}
-		self.writeConfig(absPath, nextRecent, current.killSwitch, current.connectedSinceEpoch);
+		self.writeConfig(absPath, nextRecent, current.killSwitch, current.connectedSinceEpoch, current.allowLan, current.autoConnect, current.lockdown);
+	}
+
+	// Adds multiple WireGuard .conf paths in order (selecting the first path as active).
+	public void importProfiles(Vector<string> files) {
+		if (files.isEmpty()) { throw "No files were named"; }
+		SettingsSnapshot current = self.load();
+		Vector<string> nextRecent = [];
+		string firstActive = "";
+		for raw in files {
+			if (raw.isEmpty()) { continue; }
+			string absPath = PathTools.absolute(raw);
+			if (firstActive.isEmpty()) { firstActive = absPath; }
+			if (!nextRecent.contains(absPath) && nextRecent.length < 5) { nextRecent.push(absPath); }
+		}
+		if (firstActive.isEmpty()) { throw "No files were named"; }
+		for item in current.recentFiles {
+			if (!nextRecent.contains(item) && nextRecent.length < 5) { nextRecent.push(item); }
+		}
+		self.writeConfig(firstActive, nextRecent, current.killSwitch, current.connectedSinceEpoch, current.allowLan, current.autoConnect, current.lockdown);
+	}
+
+	// Removes a single saved profile from recent history (and falls back active profile cleanly).
+	public void removeProfile(string targetPath) {
+		if (targetPath.isEmpty()) { return; }
+		SettingsSnapshot current = self.load();
+		Vector<string> nextRecent = [];
+		for item in current.recentFiles {
+			if (item != targetPath) { nextRecent.push(item); }
+		}
+		string nextActive = current.file;
+		if (nextActive == targetPath) {
+			nextActive = nextRecent.isEmpty() ? "" : nextRecent.get(0);
+		}
+		self.writeConfig(nextActive, nextRecent, current.killSwitch, current.connectedSinceEpoch, current.allowLan, current.autoConnect, current.lockdown);
 	}
 
 	public void clearRecent() {
 		SettingsSnapshot current = self.load();
-		if (current.file.isEmpty() && !current.killSwitch && current.connectedSinceEpoch <= 0LL && !FileSystem.isFile(self.path)) { return; }
+		if (current.file.isEmpty() && !current.killSwitch && !current.allowLan && !current.autoConnect && !current.lockdown && current.connectedSinceEpoch <= 0LL && !FileSystem.isFile(self.path)) { return; }
 		Vector<string> empty = [];
-		self.writeConfig(current.file, empty, current.killSwitch, current.connectedSinceEpoch);
+		self.writeConfig(current.file, empty, current.killSwitch, current.connectedSinceEpoch, current.allowLan, current.autoConnect, current.lockdown);
 	}
 
 	public void restoreProfiles(string activeFile, Vector<string> recent) {
@@ -100,20 +149,38 @@ class Settings {
 		for item in recent {
 			if (!item.isEmpty() && !cleaned.contains(item) && cleaned.length < 5) { cleaned.push(item); }
 		}
-		self.writeConfig(activeFile, cleaned, current.killSwitch, current.connectedSinceEpoch);
+		self.writeConfig(activeFile, cleaned, current.killSwitch, current.connectedSinceEpoch, current.allowLan, current.autoConnect, current.lockdown);
 	}
 
 	public void setKillSwitch(bool enabled) {
 		SettingsSnapshot current = self.load();
 		if (current.killSwitch == enabled && FileSystem.isFile(self.path)) { return; }
-		self.writeConfig(current.file, current.recentFiles, enabled, current.connectedSinceEpoch);
+		self.writeConfig(current.file, current.recentFiles, enabled, current.connectedSinceEpoch, current.allowLan, current.autoConnect, current.lockdown);
+	}
+
+	public void setAllowLan(bool enabled) {
+		SettingsSnapshot current = self.load();
+		if (current.allowLan == enabled && FileSystem.isFile(self.path)) { return; }
+		self.writeConfig(current.file, current.recentFiles, current.killSwitch, current.connectedSinceEpoch, enabled, current.autoConnect, current.lockdown);
+	}
+
+	public void setAutoConnect(bool enabled) {
+		SettingsSnapshot current = self.load();
+		if (current.autoConnect == enabled && FileSystem.isFile(self.path)) { return; }
+		self.writeConfig(current.file, current.recentFiles, current.killSwitch, current.connectedSinceEpoch, current.allowLan, enabled, current.lockdown);
+	}
+
+	public void setLockdown(bool enabled) {
+		SettingsSnapshot current = self.load();
+		if (current.lockdown == enabled && FileSystem.isFile(self.path)) { return; }
+		self.writeConfig(current.file, current.recentFiles, current.killSwitch, current.connectedSinceEpoch, current.allowLan, current.autoConnect, enabled);
 	}
 
 	public void setConnectedSince(long long epochSeconds) {
 		long long safe = epochSeconds > 0LL ? epochSeconds : 0LL;
 		SettingsSnapshot current = self.load();
 		if (current.connectedSinceEpoch == safe && FileSystem.isFile(self.path)) { return; }
-		self.writeConfig(current.file, current.recentFiles, current.killSwitch, safe);
+		self.writeConfig(current.file, current.recentFiles, current.killSwitch, safe, current.allowLan, current.autoConnect, current.lockdown);
 	}
 
 	public void chooseAndMarkConnected(string file, long long epochSeconds) {
@@ -121,7 +188,7 @@ class Settings {
 		SettingsSnapshot current = self.load();
 		if (file.isEmpty()) {
 			if (current.connectedSinceEpoch == safe && FileSystem.isFile(self.path)) { return; }
-			self.writeConfig(current.file, current.recentFiles, current.killSwitch, safe);
+			self.writeConfig(current.file, current.recentFiles, current.killSwitch, safe, current.allowLan, current.autoConnect, current.lockdown);
 			return;
 		}
 		string absPath = PathTools.absolute(file);
@@ -129,16 +196,16 @@ class Settings {
 		for item in current.recentFiles {
 			if (item != absPath && nextRecent.length < 5) { nextRecent.push(item); }
 		}
-		self.writeConfig(absPath, nextRecent, current.killSwitch, safe);
+		self.writeConfig(absPath, nextRecent, current.killSwitch, safe, current.allowLan, current.autoConnect, current.lockdown);
 	}
 
 	public void clearConnectedSince() {
 		SettingsSnapshot current = self.load();
 		if (current.connectedSinceEpoch <= 0LL) { return; }
-		self.writeConfig(current.file, current.recentFiles, current.killSwitch, 0LL);
+		self.writeConfig(current.file, current.recentFiles, current.killSwitch, 0LL, current.allowLan, current.autoConnect, current.lockdown);
 	}
 
-	private void writeConfig(string activeFile, Vector<string> recent, bool killSwitchEnabled, long long connectedSinceEpoch) {
+	private void writeConfig(string activeFile, Vector<string> recent, bool killSwitchEnabled, long long connectedSinceEpoch, bool allowLanEnabled, bool autoConnectEnabled, bool lockdownEnabled) {
 		FileSystem.mkdirp(PathTools.dirname(self.path), 0o700);
 		JSONValue stored = JSONValue.makeObject();
 		if (!activeFile.isEmpty()) { stored.set("file", JSONValue.makeString(activeFile)); }
@@ -148,6 +215,9 @@ class Settings {
 		}
 		stored.set("recent", recentArr);
 		stored.set("killSwitch", JSONValue.makeBool(killSwitchEnabled));
+		stored.set("allowLan", JSONValue.makeBool(allowLanEnabled));
+		stored.set("autoConnect", JSONValue.makeBool(autoConnectEnabled));
+		stored.set("lockdown", JSONValue.makeBool(lockdownEnabled));
 		if (connectedSinceEpoch > 0LL) {
 			stored.set("connectedSince", JSONValue.makeIntegral((double)connectedSinceEpoch));
 		}

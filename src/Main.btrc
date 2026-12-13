@@ -4,13 +4,14 @@ import Library.System.Terminal.Console;
 import Library.UI.Native;
 import Library.UI.Native.IFilePicker;
 
+import ./Diagnostics.btrc;
 import ./KillSwitch.btrc;
 import ./Profile.btrc;
 import ./Settings.btrc;
 import ./Tunnel.btrc;
 import ./Window.btrc;
 
-string usage() { return "btrvpn                the window\n" + "btrvpn status         connected, connecting or disconnected\n" + "btrvpn connect        bring the tunnel up from the chosen file\n" + "btrvpn disconnect     take it down\n" + "btrvpn toggle         the other of the two\n" + "btrvpn choose [FILE]  remember FILE as the WireGuard file; without FILE, ask with a file chooser\n" + "btrvpn killswitch [status|on|off]  inspect or toggle the OS firewall Kill Switch"; }
+string usage() { return "btrvpn                the window\n" + "btrvpn status         connected, connecting or disconnected\n" + "btrvpn metrics        print live WireGuard RX/TX bytes and latest handshake\n" + "btrvpn leak-check     inspect OS egress route and DNS resolvers for leaks\n" + "btrvpn connect        bring the tunnel up from the chosen file\n" + "btrvpn disconnect     take it down\n" + "btrvpn toggle         the other of the two\n" + "btrvpn choose [FILE]  remember FILE as the WireGuard file; without FILE, ask with a file chooser\n" + "btrvpn killswitch [status|on [--allow-lan]|off]  inspect or toggle the OS firewall Kill Switch"; }
 
 // The desktop's own file chooser. "" when it was closed without a choice.
 string ask() {
@@ -43,11 +44,12 @@ void window(Settings settings, Tunnel tunnel, SystemKillSwitch killSwitch) {
 }
 
 void connectWithState(Settings settings, Tunnel tunnel, SystemKillSwitch killSwitch) {
-	string file = settings.file();
+	SettingsSnapshot snap = settings.load();
+	string file = snap.file;
 	KillSwitchStatus ks = killSwitch.status();
 	if (ks.isArmed() && !file.isEmpty()) {
 		WireGuardProfile prof = WireGuardProfile.fromFile(file);
-		KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(tunnel.interfaceName(), prof.endpoint, false, true);
+		KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(tunnel.interfaceName(), prof.endpoint, snap.allowLan, true);
 		killSwitch.enable(spec);
 	}
 	tunnel.connect(file);
@@ -70,6 +72,22 @@ int main(Vector<string> args) {
 			TunnelState state = tunnel.state();
 			print(state == TUNNEL_UP ? "connected" : state == TUNNEL_STARTING ? "connecting" : "disconnected");
 		}
+		else if (command == "metrics") {
+			TunnelMetrics m = tunnel.metrics();
+			if (!m.available) {
+				print("unavailable");
+			} else {
+				long long age = m.latestHandshakeEpoch > 0LL ? (DateTime.nowUtc().toUnix() - m.latestHandshakeEpoch) : -1LL;
+				string hs = WireGuardProfile.formatHandshakeAge(age, m.latestHandshakeEpoch > 0LL);
+				print(f"rx={WireGuardProfile.formatTransferBytes(m.rxBytes)} tx={WireGuardProfile.formatTransferBytes(m.txBytes)} handshake={hs}");
+			}
+		}
+		else if (command == "leak-check") {
+			var checker = SystemLeakChecker();
+			WireGuardProfile prof = WireGuardProfile.fromFile(settings.file());
+			LeakCheckResult res = checker.run(prof, tunnel.state(), tunnel.interfaceName());
+			print(res.summary);
+		}
 		else if (command == "connect") { connectWithState(settings, tunnel, killSwitch); }
 		else if (command == "disconnect") { disconnectWithState(settings, tunnel); }
 		else if (command == "toggle") {
@@ -88,10 +106,17 @@ int main(Vector<string> args) {
 				else if (ks.needsHelper()) { print(f"helper-required ({ks.backend}): {ks.detail}"); }
 				else { print(f"off ({ks.backend})"); }
 			} else if (sub == "on") {
+				bool allowLan = settings.allowLan();
+				for (int i = 2; i < args.length; i++) {
+					if (args.get(i) == "--allow-lan") { allowLan = true; }
+					else if (args.get(i) == "--no-lan") { allowLan = false; }
+					else { Console.error(usage()); return 2; }
+				}
 				WireGuardProfile prof = WireGuardProfile.fromFile(settings.file());
-				KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(tunnel.interfaceName(), prof.endpoint, false, true);
+				KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(tunnel.interfaceName(), prof.endpoint, allowLan, true);
 				KillSwitchStatus ks = killSwitch.enable(spec);
 				if (!ks.isArmed()) { throw ks.detail; }
+				settings.setAllowLan(allowLan);
 				settings.setKillSwitch(true);
 				print(f"armed ({ks.backend})");
 			} else if (sub == "off") {

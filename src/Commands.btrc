@@ -2,7 +2,7 @@
 //!
 //! Routes every user-facing action (buttons, shortcuts, menu bar, context menu,
 //! MCP tools, and deterministic `GoalPlayer` playback) through one `Commands`
-//! dispatcher with universal undo/redo on profile and Kill Switch edits.
+//! dispatcher with universal undo/redo on profile, Kill Switch, and preference edits.
 
 import Library.Core.Collections.Vector;
 import Library.Core.Commands.Arguments;
@@ -10,91 +10,66 @@ import Library.Core.Commands.Command;
 import Library.Core.Commands.UndoHistory;
 import Library.Core.Commands;
 import Library.Core.Data.JSON;
+import Library.Core.Text.Strings;
 
 /// Application surface controlled by `VpnCommands` (implemented by `VpnWindow`
 /// and headless unit-test doubles).
 interface IVpnCommandTarget extends IDocument {
-	/// Current active profile path, or `""` when unconfigured.
 	string cmdActiveProfilePath();
-	/// Copy of the current MRU recent profile paths.
 	Vector<string> cmdRecentProfilePaths();
-	/// Whether the OS firewall Kill Switch is currently verified armed.
 	bool cmdIsKillSwitchArmed();
-	/// Whether the window is closed or refusing commands.
+	bool cmdAllowLan();
+	bool cmdAutoConnect();
+	bool cmdLockdown();
 	bool cmdIsClosed();
-	/// Whether a tunnel transition is currently in flight.
 	bool cmdIsTransitioning();
-	/// Whether the tunnel is currently connected.
 	bool cmdIsConnected();
-	/// Whether a valid WireGuard profile path is configured.
 	bool cmdHasProfile();
-	/// Whether the configured profile has a parsed endpoint.
 	bool cmdHasEndpoint();
-	/// Whether the configured profile has a parsed tunnel IP address.
 	bool cmdHasAddress();
-	/// Whether the configured profile file exists on disk.
+	bool cmdHasDns();
 	bool cmdProfileExists();
-	/// Whether the error banner is currently visible.
 	bool cmdHasError();
-	/// Returns a JSON status snapshot (never includes PrivateKey or PresharedKey).
 	JSONValue cmdStatusJSON();
 
-	/// Selects `path` as the active profile (resolving sandbox fixtures when active).
 	bool cmdSelectProfile(string path);
-	/// Opens the native `.conf` file chooser, or selects `optionalPath` when provided.
 	bool cmdChooseFile(string optionalPath);
-	/// Clears recent profile history while preserving the active profile.
+	bool cmdImportClipboard(string optionalContent, string optionalName);
+	bool cmdImportFiles(Vector<string> paths);
+	bool cmdRemoveProfile(string pathOrEmpty, int optionalIndex);
 	void cmdClearRecentProfiles();
-	/// Restores active profile and recent list (used by `VpnProfileEdit` undo/redo).
 	void cmdRestoreProfileState(string activePath, Vector<string> recentPaths);
 
-	/// Connects the active WireGuard tunnel.
 	void cmdConnect();
-	/// Disconnects or cancels the active WireGuard tunnel.
 	void cmdDisconnect();
-	/// Runs the context-aware primary action (choose / connect / cancel / disconnect).
 	void cmdToggleTunnel();
-	/// Reconnects an active tunnel (or connects when disconnected).
 	void cmdReconnect();
-	/// Refreshes settings, profile metadata, tunnel state, and verified firewall status.
 	void cmdRefresh();
 
-	/// Arms or disarms the verified OS firewall Kill Switch.
-	/// Returns true when the requested state was applied (or dispatched async);
-	/// returns false if rejected immediately (e.g. unprivileged helper missing in sandbox).
 	bool cmdSetKillSwitch(bool enabled);
-	/// Toggles the verified OS firewall Kill Switch.
 	void cmdToggleKillSwitch();
+	bool cmdSetAllowLan(bool enabled);
+	bool cmdSetAutoConnect(bool enabled);
+	bool cmdSetLockdown(bool enabled);
 
-	/// Opens the anchored Server Picker popover.
 	void cmdOpenServerPicker();
-	/// Dismisses the anchored Server Picker popover.
 	void cmdCloseServerPicker();
-	/// Selects a recent profile by zero-based MRU index.
 	bool cmdSelectRecentAt(int index);
 
-	/// Opens the anchored Settings popover.
 	void cmdOpenSettings();
-	/// Dismisses the anchored Settings popover.
 	void cmdCloseSettings();
 
-	/// Copies the peer endpoint to clipboard (or sandbox clipboard during playback).
 	void cmdCopyEndpoint();
-	/// Copies the tunnel IP address to clipboard (or sandbox clipboard during playback).
 	void cmdCopyTunnelIp();
-	/// Copies the configuration path to clipboard (or sandbox clipboard during playback).
+	void cmdCopyDns();
 	void cmdCopyConfigPath();
-	/// Reveals the active configuration file in Finder / File Manager (no-op in sandbox).
 	void cmdRevealConfig();
+	void cmdRunLeakCheck();
 
-	/// Copies normalized error details to clipboard.
 	void cmdCopyError();
-	/// Dismisses the error banner and restores window height.
 	void cmdDismissError();
 
-	/// Opens the `Debug -> Goals & Telemetry` inspector drawer window.
 	void cmdOpenGoalsDrawer();
-	/// Closes the `Debug -> Goals & Telemetry` inspector drawer window.
 	void cmdCloseGoalsDrawer();
 }
 
@@ -137,21 +112,38 @@ class VpnProfileEdit implements IEdit {
 	public bool merge(IEdit later) { return false; }
 }
 
-/// Undoable edit restoring the verified OS firewall Kill Switch state.
-class VpnKillSwitchEdit implements IEdit {
-	private IVpnCommandTarget _target;
-	private bool _beforeEnabled;
-	private bool _afterEnabled;
+/// Identifies boolean preference fields managed by `VpnBoolPrefEdit`.
+enum VpnBoolPrefKind {
+	VPN_PREF_KILL_SWITCH = 0,
+	VPN_PREF_ALLOW_LAN = 1,
+	VPN_PREF_AUTO_CONNECT = 2,
+	VPN_PREF_LOCKDOWN = 3
+};
 
-	public VpnKillSwitchEdit(IVpnCommandTarget target, bool beforeEnabled, bool afterEnabled) {
+/// Undoable edit restoring Kill Switch, Allow LAN, Auto-Connect, or Lockdown flags.
+class VpnBoolPrefEdit implements IEdit {
+	private IVpnCommandTarget _target;
+	private VpnBoolPrefKind _kind;
+	private bool _before;
+	private bool _after;
+
+	public VpnBoolPrefEdit(IVpnCommandTarget target, VpnBoolPrefKind kind, bool before, bool after) {
 		self._target = target;
-		self._beforeEnabled = beforeEnabled;
-		self._afterEnabled = afterEnabled;
+		self._kind = kind;
+		self._before = before;
+		self._after = after;
 	}
 
-	public void undo() { self._target.cmdSetKillSwitch(self._beforeEnabled); }
+	private void apply(bool value) {
+		if (self._kind == VPN_PREF_KILL_SWITCH) { self._target.cmdSetKillSwitch(value); }
+		else if (self._kind == VPN_PREF_ALLOW_LAN) { self._target.cmdSetAllowLan(value); }
+		else if (self._kind == VPN_PREF_AUTO_CONNECT) { self._target.cmdSetAutoConnect(value); }
+		else { self._target.cmdSetLockdown(value); }
+	}
 
-	public void redo() { self._target.cmdSetKillSwitch(self._afterEnabled); }
+	public void undo() { self.apply(self._before); }
+
+	public void redo() { self.apply(self._after); }
 
 	public long long sizeBytes() { return 64LL; }
 
@@ -162,27 +154,35 @@ class VpnKillSwitchEdit implements IEdit {
 enum VpnCommandId {
 	VPN_CMD_PROFILE_SELECT = 0,
 	VPN_CMD_PROFILE_CHOOSE_FILE = 1,
-	VPN_CMD_PROFILE_CLEAR_RECENT = 2,
-	VPN_CMD_TUNNEL_CONNECT = 3,
-	VPN_CMD_TUNNEL_DISCONNECT = 4,
-	VPN_CMD_TUNNEL_TOGGLE = 5,
-	VPN_CMD_TUNNEL_RECONNECT = 6,
-	VPN_CMD_TUNNEL_REFRESH = 7,
-	VPN_CMD_KILLSWITCH_SET = 8,
-	VPN_CMD_KILLSWITCH_TOGGLE = 9,
-	VPN_CMD_PICKER_OPEN = 10,
-	VPN_CMD_PICKER_CLOSE = 11,
-	VPN_CMD_PICKER_SELECT_RECENT = 12,
-	VPN_CMD_SETTINGS_OPEN = 13,
-	VPN_CMD_SETTINGS_CLOSE = 14,
-	VPN_CMD_DIAG_COPY_ENDPOINT = 15,
-	VPN_CMD_DIAG_COPY_TUNNEL_IP = 16,
-	VPN_CMD_DIAG_COPY_CONFIG_PATH = 17,
-	VPN_CMD_DIAG_REVEAL_CONFIG = 18,
-	VPN_CMD_ERROR_COPY = 19,
-	VPN_CMD_ERROR_DISMISS = 20,
-	VPN_CMD_DEBUG_OPEN_GOALS = 21,
-	VPN_CMD_DEBUG_CLOSE_GOALS = 22
+	VPN_CMD_PROFILE_IMPORT_CLIPBOARD = 2,
+	VPN_CMD_PROFILE_IMPORT_FILES = 3,
+	VPN_CMD_PROFILE_REMOVE = 4,
+	VPN_CMD_PROFILE_CLEAR_RECENT = 5,
+	VPN_CMD_TUNNEL_CONNECT = 6,
+	VPN_CMD_TUNNEL_DISCONNECT = 7,
+	VPN_CMD_TUNNEL_TOGGLE = 8,
+	VPN_CMD_TUNNEL_RECONNECT = 9,
+	VPN_CMD_TUNNEL_REFRESH = 10,
+	VPN_CMD_KILLSWITCH_SET = 11,
+	VPN_CMD_KILLSWITCH_TOGGLE = 12,
+	VPN_CMD_KILLSWITCH_SET_ALLOW_LAN = 13,
+	VPN_CMD_PREF_AUTO_CONNECT = 14,
+	VPN_CMD_PREF_LOCKDOWN = 15,
+	VPN_CMD_PICKER_OPEN = 16,
+	VPN_CMD_PICKER_CLOSE = 17,
+	VPN_CMD_PICKER_SELECT_RECENT = 18,
+	VPN_CMD_SETTINGS_OPEN = 19,
+	VPN_CMD_SETTINGS_CLOSE = 20,
+	VPN_CMD_DIAG_COPY_ENDPOINT = 21,
+	VPN_CMD_DIAG_COPY_TUNNEL_IP = 22,
+	VPN_CMD_DIAG_COPY_DNS = 23,
+	VPN_CMD_DIAG_COPY_CONFIG_PATH = 24,
+	VPN_CMD_DIAG_REVEAL_CONFIG = 25,
+	VPN_CMD_DIAG_LEAK_CHECK = 26,
+	VPN_CMD_ERROR_COPY = 27,
+	VPN_CMD_ERROR_DISMISS = 28,
+	VPN_CMD_DEBUG_OPEN_GOALS = 29,
+	VPN_CMD_DEBUG_CLOSE_GOALS = 30
 };
 
 /// Unified `ICommand` implementation delegating to `IVpnCommandTarget`.
@@ -200,20 +200,19 @@ class VpnCommandHandler implements ICommand {
 		VpnCommandId id = self._id;
 		bool busy = self._target.cmdIsTransitioning();
 		bool connected = self._target.cmdIsConnected();
-		if (id == VPN_CMD_PROFILE_SELECT || id == VPN_CMD_PROFILE_CLEAR_RECENT || id == VPN_CMD_PICKER_OPEN || id == VPN_CMD_PICKER_SELECT_RECENT) {
+		if (id == VPN_CMD_PROFILE_SELECT || id == VPN_CMD_PROFILE_CLEAR_RECENT || id == VPN_CMD_PROFILE_REMOVE || id == VPN_CMD_PICKER_OPEN || id == VPN_CMD_PICKER_SELECT_RECENT) {
 			if (busy) { return CommandAvailability.disabled("wait for current tunnel transition to finish"); }
-		} else if (id == VPN_CMD_PROFILE_CHOOSE_FILE) {
+		} else if (id == VPN_CMD_PROFILE_CHOOSE_FILE || id == VPN_CMD_PROFILE_IMPORT_CLIPBOARD || id == VPN_CMD_PROFILE_IMPORT_FILES) {
 			if (busy || connected) { return CommandAvailability.disabled("disconnect before importing a new configuration file"); }
-		} else if (id == VPN_CMD_TUNNEL_CONNECT) {
-			if (!self._target.cmdHasProfile()) { return CommandAvailability.disabled("select a WireGuard configuration file first"); }
-			if (busy) { return CommandAvailability.disabled("tunnel transition already in progress"); }
-		} else if (id == VPN_CMD_TUNNEL_RECONNECT) {
+		} else if (id == VPN_CMD_TUNNEL_CONNECT || id == VPN_CMD_TUNNEL_RECONNECT) {
 			if (!self._target.cmdHasProfile()) { return CommandAvailability.disabled("select a WireGuard configuration file first"); }
 			if (busy) { return CommandAvailability.disabled("tunnel transition already in progress"); }
 		} else if (id == VPN_CMD_DIAG_COPY_ENDPOINT) {
 			if (!self._target.cmdHasEndpoint()) { return CommandAvailability.disabled("active profile has no endpoint"); }
 		} else if (id == VPN_CMD_DIAG_COPY_TUNNEL_IP) {
 			if (!self._target.cmdHasAddress()) { return CommandAvailability.disabled("active profile has no tunnel IP address"); }
+		} else if (id == VPN_CMD_DIAG_COPY_DNS) {
+			if (!self._target.cmdHasDns()) { return CommandAvailability.disabled("active profile has no DNS server configured"); }
 		} else if (id == VPN_CMD_DIAG_COPY_CONFIG_PATH) {
 			if (!self._target.cmdHasProfile()) { return CommandAvailability.disabled("no configuration file selected"); }
 		} else if (id == VPN_CMD_DIAG_REVEAL_CONFIG) {
@@ -224,126 +223,122 @@ class VpnCommandHandler implements ICommand {
 		return CommandAvailability.enabled();
 	}
 
-	public CommandResult perform(CommandArguments args, CommandContext context) {
+	private CommandResult finishProfileEdit(string beforePath, Vector<string> beforeRecent) {
+		string afterPath = self._target.cmdActiveProfilePath();
+		Vector<string> afterRecent = self._target.cmdRecentProfilePaths();
+		bool changed = beforePath != afterPath || !VpnProfileEdit.sameList(beforeRecent, afterRecent);
+		IEdit? edit = changed ? (IEdit)VpnProfileEdit(self._target, beforePath, beforeRecent, afterPath, afterRecent) : null;
+		return CommandResult.done(edit, self._target.cmdStatusJSON());
+	}
+
+	private CommandResult finishBoolPrefEdit(VpnBoolPrefKind kind, bool beforeVal, bool applied, bool afterVal) {
+		IEdit? edit = (applied && beforeVal != afterVal) ? (IEdit)VpnBoolPrefEdit(self._target, kind, beforeVal, afterVal) : null;
+		return CommandResult.done(edit, self._target.cmdStatusJSON());
+	}
+
+	private CommandResult performProfileCommand(CommandArguments args) {
 		VpnCommandId id = self._id;
+		string beforePath = self._target.cmdActiveProfilePath();
+		Vector<string> beforeRecent = self._target.cmdRecentProfilePaths();
 		if (id == VPN_CMD_PROFILE_SELECT) {
 			string path = args.text("path");
 			if (path.isEmpty()) { return CommandResult.refuse("path must not be empty"); }
-			string beforePath = self._target.cmdActiveProfilePath();
-			Vector<string> beforeRecent = self._target.cmdRecentProfilePaths();
 			if (!self._target.cmdSelectProfile(path)) { return CommandResult.refuse(f"cannot select profile '{path}'"); }
-			string afterPath = self._target.cmdActiveProfilePath();
-			Vector<string> afterRecent = self._target.cmdRecentProfilePaths();
-			bool changed = beforePath != afterPath || !VpnProfileEdit.sameList(beforeRecent, afterRecent);
-			IEdit? edit = changed ? (IEdit)VpnProfileEdit(self._target, beforePath, beforeRecent, afterPath, afterRecent) : null;
-			return CommandResult.done(edit, self._target.cmdStatusJSON());
+			return self.finishProfileEdit(beforePath, beforeRecent);
 		}
 		if (id == VPN_CMD_PROFILE_CHOOSE_FILE) {
 			string optPath = args.has("path") ? args.text("path") : "";
 			if (!self._target.cmdChooseFile(optPath)) { return CommandResult.refuse("unable to open file chooser"); }
 			return CommandResult.done(null, self._target.cmdStatusJSON());
 		}
-		if (id == VPN_CMD_PROFILE_CLEAR_RECENT) {
-			string beforePath = self._target.cmdActiveProfilePath();
-			Vector<string> beforeRecent = self._target.cmdRecentProfilePaths();
-			self._target.cmdClearRecentProfiles();
-			string afterPath = self._target.cmdActiveProfilePath();
-			Vector<string> afterRecent = self._target.cmdRecentProfilePaths();
-			bool changed = beforePath != afterPath || !VpnProfileEdit.sameList(beforeRecent, afterRecent);
-			IEdit? edit = changed ? (IEdit)VpnProfileEdit(self._target, beforePath, beforeRecent, afterPath, afterRecent) : null;
-			return CommandResult.done(edit, self._target.cmdStatusJSON());
+		if (id == VPN_CMD_PROFILE_IMPORT_CLIPBOARD) {
+			string content = args.has("content") ? args.text("content") : "";
+			string name = args.has("name") ? args.text("name") : "";
+			if (!self._target.cmdImportClipboard(content, name)) {
+				return CommandResult.done(null, self._target.cmdStatusJSON());
+			}
+			return self.finishProfileEdit(beforePath, beforeRecent);
 		}
-		if (id == VPN_CMD_TUNNEL_CONNECT) {
-			self._target.cmdConnect();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
+		if (id == VPN_CMD_PROFILE_IMPORT_FILES) {
+			Vector<string> paths = [];
+			if (args.has("paths")) {
+				string raw = args.text("paths");
+				Vector<string> parts = Strings.split(raw, ",");
+				for part in parts {
+					string trimmed = part.trim();
+					if (!trimmed.isEmpty()) { paths.push(trimmed); }
+				}
+			}
+			if (!self._target.cmdImportFiles(paths)) { return CommandResult.refuse("unable to import WireGuard profiles"); }
+			return self.finishProfileEdit(beforePath, beforeRecent);
 		}
-		if (id == VPN_CMD_TUNNEL_DISCONNECT) {
-			self._target.cmdDisconnect();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
-		}
-		if (id == VPN_CMD_TUNNEL_TOGGLE) {
-			self._target.cmdToggleTunnel();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
-		}
-		if (id == VPN_CMD_TUNNEL_RECONNECT) {
-			self._target.cmdReconnect();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
-		}
-		if (id == VPN_CMD_TUNNEL_REFRESH) {
-			self._target.cmdRefresh();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
-		}
-		if (id == VPN_CMD_KILLSWITCH_SET) {
-			bool enabled = args.flag("enabled");
-			bool beforeEnabled = self._target.cmdIsKillSwitchArmed();
-			bool applied = self._target.cmdSetKillSwitch(enabled);
-			bool afterEnabled = self._target.cmdIsKillSwitchArmed();
-			IEdit? edit = (applied && beforeEnabled != afterEnabled) ? (IEdit)VpnKillSwitchEdit(self._target, beforeEnabled, afterEnabled) : null;
-			return CommandResult.done(edit, self._target.cmdStatusJSON());
-		}
-		if (id == VPN_CMD_KILLSWITCH_TOGGLE) {
-			self._target.cmdToggleKillSwitch();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
-		}
-		if (id == VPN_CMD_PICKER_OPEN) {
-			self._target.cmdOpenServerPicker();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
-		}
-		if (id == VPN_CMD_PICKER_CLOSE) {
-			self._target.cmdCloseServerPicker();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
+		if (id == VPN_CMD_PROFILE_REMOVE) {
+			string path = args.has("path") ? args.text("path") : "";
+			int idx = args.has("index") ? (int)args.integer("index") : -1;
+			if (!self._target.cmdRemoveProfile(path, idx)) { return CommandResult.refuse("profile not found in saved list"); }
+			return self.finishProfileEdit(beforePath, beforeRecent);
 		}
 		if (id == VPN_CMD_PICKER_SELECT_RECENT) {
 			int idx = (int)args.integer("index");
-			string beforePath = self._target.cmdActiveProfilePath();
-			Vector<string> beforeRecent = self._target.cmdRecentProfilePaths();
 			if (idx < 0 || idx >= beforeRecent.length) {
 				return CommandResult.refuse(f"recent profile index {idx} is out of range (0..{beforeRecent.length - 1})");
 			}
 			if (!self._target.cmdSelectRecentAt(idx)) { return CommandResult.refuse(f"cannot select recent profile {idx}"); }
-			string afterPath = self._target.cmdActiveProfilePath();
-			Vector<string> afterRecent = self._target.cmdRecentProfilePaths();
-			bool changed = beforePath != afterPath || !VpnProfileEdit.sameList(beforeRecent, afterRecent);
-			IEdit? edit = changed ? (IEdit)VpnProfileEdit(self._target, beforePath, beforeRecent, afterPath, afterRecent) : null;
-			return CommandResult.done(edit, self._target.cmdStatusJSON());
+			return self.finishProfileEdit(beforePath, beforeRecent);
 		}
-		if (id == VPN_CMD_SETTINGS_OPEN) {
-			self._target.cmdOpenSettings();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
+		self._target.cmdClearRecentProfiles();
+		return self.finishProfileEdit(beforePath, beforeRecent);
+	}
+
+	public CommandResult perform(CommandArguments args, CommandContext context) {
+		VpnCommandId id = self._id;
+		if (id == VPN_CMD_PROFILE_SELECT || id == VPN_CMD_PROFILE_CHOOSE_FILE || id == VPN_CMD_PROFILE_IMPORT_CLIPBOARD || id == VPN_CMD_PROFILE_IMPORT_FILES || id == VPN_CMD_PROFILE_REMOVE || id == VPN_CMD_PROFILE_CLEAR_RECENT || id == VPN_CMD_PICKER_SELECT_RECENT) {
+			return self.performProfileCommand(args);
 		}
-		if (id == VPN_CMD_SETTINGS_CLOSE) {
-			self._target.cmdCloseSettings();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
+		if (id == VPN_CMD_KILLSWITCH_SET) {
+			bool enabled = args.flag("enabled");
+			bool beforeVal = self._target.cmdIsKillSwitchArmed();
+			bool applied = self._target.cmdSetKillSwitch(enabled);
+			return self.finishBoolPrefEdit(VPN_PREF_KILL_SWITCH, beforeVal, applied, self._target.cmdIsKillSwitchArmed());
 		}
-		if (id == VPN_CMD_DIAG_COPY_ENDPOINT) {
-			self._target.cmdCopyEndpoint();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
+		if (id == VPN_CMD_KILLSWITCH_SET_ALLOW_LAN) {
+			bool enabled = args.flag("enabled");
+			bool beforeVal = self._target.cmdAllowLan();
+			bool applied = self._target.cmdSetAllowLan(enabled);
+			return self.finishBoolPrefEdit(VPN_PREF_ALLOW_LAN, beforeVal, applied, self._target.cmdAllowLan());
 		}
-		if (id == VPN_CMD_DIAG_COPY_TUNNEL_IP) {
-			self._target.cmdCopyTunnelIp();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
+		if (id == VPN_CMD_PREF_AUTO_CONNECT) {
+			bool enabled = args.flag("enabled");
+			bool beforeVal = self._target.cmdAutoConnect();
+			bool applied = self._target.cmdSetAutoConnect(enabled);
+			return self.finishBoolPrefEdit(VPN_PREF_AUTO_CONNECT, beforeVal, applied, self._target.cmdAutoConnect());
 		}
-		if (id == VPN_CMD_DIAG_COPY_CONFIG_PATH) {
-			self._target.cmdCopyConfigPath();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
+		if (id == VPN_CMD_PREF_LOCKDOWN) {
+			bool enabled = args.flag("enabled");
+			bool beforeVal = self._target.cmdLockdown();
+			bool applied = self._target.cmdSetLockdown(enabled);
+			return self.finishBoolPrefEdit(VPN_PREF_LOCKDOWN, beforeVal, applied, self._target.cmdLockdown());
 		}
-		if (id == VPN_CMD_DIAG_REVEAL_CONFIG) {
-			self._target.cmdRevealConfig();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
-		}
-		if (id == VPN_CMD_ERROR_COPY) {
-			self._target.cmdCopyError();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
-		}
-		if (id == VPN_CMD_ERROR_DISMISS) {
-			self._target.cmdDismissError();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
-		}
-		if (id == VPN_CMD_DEBUG_OPEN_GOALS) {
-			self._target.cmdOpenGoalsDrawer();
-			return CommandResult.done(null, self._target.cmdStatusJSON());
-		}
-		self._target.cmdCloseGoalsDrawer();
+		if (id == VPN_CMD_TUNNEL_CONNECT) { self._target.cmdConnect(); }
+		else if (id == VPN_CMD_TUNNEL_DISCONNECT) { self._target.cmdDisconnect(); }
+		else if (id == VPN_CMD_TUNNEL_TOGGLE) { self._target.cmdToggleTunnel(); }
+		else if (id == VPN_CMD_TUNNEL_RECONNECT) { self._target.cmdReconnect(); }
+		else if (id == VPN_CMD_TUNNEL_REFRESH) { self._target.cmdRefresh(); }
+		else if (id == VPN_CMD_KILLSWITCH_TOGGLE) { self._target.cmdToggleKillSwitch(); }
+		else if (id == VPN_CMD_PICKER_OPEN) { self._target.cmdOpenServerPicker(); }
+		else if (id == VPN_CMD_PICKER_CLOSE) { self._target.cmdCloseServerPicker(); }
+		else if (id == VPN_CMD_SETTINGS_OPEN) { self._target.cmdOpenSettings(); }
+		else if (id == VPN_CMD_SETTINGS_CLOSE) { self._target.cmdCloseSettings(); }
+		else if (id == VPN_CMD_DIAG_COPY_ENDPOINT) { self._target.cmdCopyEndpoint(); }
+		else if (id == VPN_CMD_DIAG_COPY_TUNNEL_IP) { self._target.cmdCopyTunnelIp(); }
+		else if (id == VPN_CMD_DIAG_COPY_DNS) { self._target.cmdCopyDns(); }
+		else if (id == VPN_CMD_DIAG_COPY_CONFIG_PATH) { self._target.cmdCopyConfigPath(); }
+		else if (id == VPN_CMD_DIAG_REVEAL_CONFIG) { self._target.cmdRevealConfig(); }
+		else if (id == VPN_CMD_DIAG_LEAK_CHECK) { self._target.cmdRunLeakCheck(); }
+		else if (id == VPN_CMD_ERROR_COPY) { self._target.cmdCopyError(); }
+		else if (id == VPN_CMD_ERROR_DISMISS) { self._target.cmdDismissError(); }
+		else if (id == VPN_CMD_DEBUG_OPEN_GOALS) { self._target.cmdOpenGoalsDrawer(); }
+		else { self._target.cmdCloseGoalsDrawer(); }
 		return CommandResult.done(null, self._target.cmdStatusJSON());
 	}
 }
@@ -357,40 +352,46 @@ class VpnStatusQuery implements IQuery {
 	public JSONValue read(CommandArguments args) { return self._target.cmdStatusJSON(); }
 }
 
-/// Registers all 24 BTRVPN commands onto a `Core.Commands` dispatcher.
+/// Registers all 32 BTRVPN commands onto a `Core.Commands` dispatcher.
 class VpnCommands {
-	/// Builds a `Commands` dispatcher bound to `target` with all 24 app commands registered.
 	class Commands create(IVpnCommandTarget target) {
 		var commands = Commands(target);
 		VpnCommands.registerAll(commands, target);
 		return commands;
 	}
 
-	/// Registers all 24 BTRVPN commands (1:1 with `goals.toml`) onto `commands.registry`.
 	class void registerAll(Commands commands, IVpnCommandTarget target) {
 		commands.registry.add(CommandSpec.edit("profile.select", "Select WireGuard Profile").describe("Selects a WireGuard .conf profile by path and updates recent history.").argument(ArgumentSpec.text("path")), VpnCommandHandler(target, VPN_CMD_PROFILE_SELECT));
 		commands.registry.add(CommandSpec.view("profile.choose-file", "Open Configuration Chooser").describe("Opens the native WireGuard .conf file chooser, or selects an explicit path in sandbox playback.").argument(ArgumentSpec.text("path").optional()), VpnCommandHandler(target, VPN_CMD_PROFILE_CHOOSE_FILE));
+		commands.registry.add(CommandSpec.edit("profile.import-clipboard", "Import Profile from Clipboard").describe("Imports a WireGuard .conf profile from clipboard or text into owner-only 0700/0600 storage.").argument(ArgumentSpec.text("content").optional()).argument(ArgumentSpec.text("name").optional()), VpnCommandHandler(target, VPN_CMD_PROFILE_IMPORT_CLIPBOARD));
+		commands.registry.add(CommandSpec.edit("profile.import-files", "Import Multiple Profiles").describe("Imports one or more WireGuard .conf profile paths into recent history.").argument(ArgumentSpec.text("paths").optional()), VpnCommandHandler(target, VPN_CMD_PROFILE_IMPORT_FILES));
+		commands.registry.add(CommandSpec.edit("profile.remove", "Remove Saved Profile").describe("Removes a single saved WireGuard profile from recent history by path or MRU index.").argument(ArgumentSpec.text("path").optional()).argument(ArgumentSpec.integer("index").atLeast(0LL).optional()), VpnCommandHandler(target, VPN_CMD_PROFILE_REMOVE));
 		commands.registry.add(CommandSpec.edit("profile.clear-recent", "Clear Recent Profiles").describe("Clears recent WireGuard profile history while preserving the active profile."), VpnCommandHandler(target, VPN_CMD_PROFILE_CLEAR_RECENT));
 		commands.registry.add(CommandSpec.action("tunnel.connect", "Connect VPN Tunnel").describe("Establishes the active WireGuard VPN tunnel."), VpnCommandHandler(target, VPN_CMD_TUNNEL_CONNECT));
 		commands.registry.add(CommandSpec.action("tunnel.disconnect", "Disconnect VPN Tunnel").describe("Tears down the active WireGuard tunnel or cancels an in-flight connection."), VpnCommandHandler(target, VPN_CMD_TUNNEL_DISCONNECT));
 		commands.registry.add(CommandSpec.action("tunnel.toggle", "Toggle VPN Connection").describe("Runs the context-aware primary tunnel action (choose, connect, cancel, or disconnect)."), VpnCommandHandler(target, VPN_CMD_TUNNEL_TOGGLE));
 		commands.registry.add(CommandSpec.action("tunnel.reconnect", "Reconnect VPN Tunnel").describe("Re-establishes the active WireGuard tunnel."), VpnCommandHandler(target, VPN_CMD_TUNNEL_RECONNECT));
-		commands.registry.add(CommandSpec.action("tunnel.refresh", "Refresh Tunnel Status").describe("Refreshes settings, profile metadata, live tunnel state, and verified firewall status."), VpnCommandHandler(target, VPN_CMD_TUNNEL_REFRESH));
+		commands.registry.add(CommandSpec.action("tunnel.refresh", "Refresh Tunnel Status").describe("Refreshes settings, profile metadata, live tunnel state, link metrics, and verified firewall status."), VpnCommandHandler(target, VPN_CMD_TUNNEL_REFRESH));
 		commands.registry.add(CommandSpec.edit("killswitch.set", "Set Kill Switch State").describe("Arms or disarms the verified OS firewall Kill Switch (nftables/pf).").argument(ArgumentSpec.flag("enabled")), VpnCommandHandler(target, VPN_CMD_KILLSWITCH_SET));
 		commands.registry.add(CommandSpec.action("killswitch.toggle", "Toggle Kill Switch").describe("Toggles the verified OS firewall Kill Switch."), VpnCommandHandler(target, VPN_CMD_KILLSWITCH_TOGGLE));
-		commands.registry.add(CommandSpec.view("picker.open", "Open Server Picker").describe("Opens the anchored Server Picker popover listing recent WireGuard profiles."), VpnCommandHandler(target, VPN_CMD_PICKER_OPEN));
+		commands.registry.add(CommandSpec.edit("killswitch.set-allow-lan", "Allow Local Network (LAN)").describe("Allows or blocks RFC1918/link-local LAN subnets while the OS firewall Kill Switch is armed.").argument(ArgumentSpec.flag("enabled")), VpnCommandHandler(target, VPN_CMD_KILLSWITCH_SET_ALLOW_LAN));
+		commands.registry.add(CommandSpec.edit("preferences.set-auto-connect", "Set Auto-Connect Preference").describe("Persists whether BTRVPN automatically connects the active WireGuard profile on launch.").argument(ArgumentSpec.flag("enabled")), VpnCommandHandler(target, VPN_CMD_PREF_AUTO_CONNECT));
+		commands.registry.add(CommandSpec.edit("preferences.set-lockdown", "Set Boot Lockdown Preference").describe("Persists whether BTRVPN enforces firewall lockdown across launches and disconnects.").argument(ArgumentSpec.flag("enabled")), VpnCommandHandler(target, VPN_CMD_PREF_LOCKDOWN));
+		commands.registry.add(CommandSpec.view("picker.open", "Open Server Picker").describe("Opens the anchored Server Picker popover listing saved WireGuard profiles."), VpnCommandHandler(target, VPN_CMD_PICKER_OPEN));
 		commands.registry.add(CommandSpec.view("picker.close", "Close Server Picker").describe("Dismisses the anchored Server Picker popover."), VpnCommandHandler(target, VPN_CMD_PICKER_CLOSE));
 		commands.registry.add(CommandSpec.edit("picker.select-recent", "Pick Recent Server").describe("Switches to a saved recent WireGuard server profile by MRU index.").argument(ArgumentSpec.integer("index").atLeast(0LL)), VpnCommandHandler(target, VPN_CMD_PICKER_SELECT_RECENT));
-		commands.registry.add(CommandSpec.view("settings.open", "Open Settings Popover").describe("Opens the anchored Settings popover with Kill Switch and local telemetry controls."), VpnCommandHandler(target, VPN_CMD_SETTINGS_OPEN));
+		commands.registry.add(CommandSpec.view("settings.open", "Open Settings Popover").describe("Opens the anchored Settings popover with Kill Switch, LAN, preferences, and telemetry controls."), VpnCommandHandler(target, VPN_CMD_SETTINGS_OPEN));
 		commands.registry.add(CommandSpec.view("settings.close", "Close Settings Popover").describe("Dismisses the anchored Settings popover."), VpnCommandHandler(target, VPN_CMD_SETTINGS_CLOSE));
 		commands.registry.add(CommandSpec.action("diagnostics.copy-endpoint", "Copy Peer Endpoint").describe("Copies the active WireGuard peer host:port endpoint to the clipboard."), VpnCommandHandler(target, VPN_CMD_DIAG_COPY_ENDPOINT));
 		commands.registry.add(CommandSpec.action("diagnostics.copy-tunnel-ip", "Copy Tunnel IP").describe("Copies the active WireGuard interface CIDR address to the clipboard."), VpnCommandHandler(target, VPN_CMD_DIAG_COPY_TUNNEL_IP));
+		commands.registry.add(CommandSpec.action("diagnostics.copy-dns", "Copy DNS Servers").describe("Copies configured WireGuard DNS server addresses to the clipboard."), VpnCommandHandler(target, VPN_CMD_DIAG_COPY_DNS));
 		commands.registry.add(CommandSpec.action("diagnostics.copy-config-path", "Copy Config Path").describe("Copies the filesystem path of the active WireGuard .conf file to the clipboard."), VpnCommandHandler(target, VPN_CMD_DIAG_COPY_CONFIG_PATH));
 		commands.registry.add(CommandSpec.action("diagnostics.reveal-config", "Reveal Config File").describe("Reveals the active WireGuard .conf file in Finder or File Manager."), VpnCommandHandler(target, VPN_CMD_DIAG_REVEAL_CONFIG));
+		commands.registry.add(CommandSpec.action("diagnostics.leak-check", "Run Routing & DNS Leak Check").describe("Inspects live OS egress route and DNS resolvers off @ui for routing or DNS leaks."), VpnCommandHandler(target, VPN_CMD_DIAG_LEAK_CHECK));
 		commands.registry.add(CommandSpec.action("error.copy", "Copy Error Details").describe("Copies normalized error headline and cause text to the clipboard."), VpnCommandHandler(target, VPN_CMD_ERROR_COPY));
 		commands.registry.add(CommandSpec.view("error.dismiss", "Dismiss Error Banner").describe("Dismisses the non-destructive error banner and restores window height."), VpnCommandHandler(target, VPN_CMD_ERROR_DISMISS));
 		commands.registry.add(CommandSpec.view("debug.open-goals", "Open Goals & Telemetry Drawer").describe("Opens the Debug -> Goals & Telemetry inspector window."), VpnCommandHandler(target, VPN_CMD_DEBUG_OPEN_GOALS));
 		commands.registry.add(CommandSpec.view("debug.close-goals", "Close Goals & Telemetry Drawer").describe("Closes the Debug -> Goals & Telemetry inspector window."), VpnCommandHandler(target, VPN_CMD_DEBUG_CLOSE_GOALS));
-		commands.registry.addQuery(CommandSpec.query("vpn.status", "Inspect VPN Status").describe("Returns live VPN phase, parsed non-secret profile metadata, Kill Switch verification status, and UI state."), VpnStatusQuery(target));
+		commands.registry.addQuery(CommandSpec.query("vpn.status", "Inspect VPN Status").describe("Returns live VPN phase, parsed non-secret profile metadata, link metrics, leak check verdict, Kill Switch verification status, preferences, and UI state."), VpnStatusQuery(target));
 	}
 }

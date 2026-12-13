@@ -1,0 +1,992 @@
+//! Decomposed dark-studio UI view components for BTRVPN:
+//! `VpnHeroCard`, `VpnProfileCard`, and `VpnErrorBanner` (each < 250 LOC).
+
+import Library.Core.Math;
+import Library.Core.Time.DateTime;
+import Library.Interop.Callback;
+import Library.Media.Image;
+import Library.UI.Native;
+import Library.UI.Native.App;
+import Library.UI.Native.IButton;
+import Library.UI.Native.IImageView;
+import Library.UI.Native.ILabel;
+import Library.UI.Native.IPanel;
+import Library.UI.Native.IProgressIndicator;
+import Library.UI.Native.IView;
+
+import ./Diagnostics.btrc;
+import ./Icon.btrc;
+import ./KillSwitch.btrc;
+import ./Profile.btrc;
+import ./Tunnel.btrc;
+import ./VpnState.btrc;
+
+/// Callbacks from `VpnHeroCard`, `VpnProfileCard`, and `VpnErrorBanner` to `VpnWindow`.
+interface IVpnViewHost {
+	@ui void onViewSettingsClicked();
+	@ui void onViewServerPickerClicked();
+	@ui void onViewChangeClicked();
+	@ui void onViewLeakCheckClicked();
+	@ui void onViewCopyErrorClicked();
+	@ui void onViewDismissErrorClicked();
+	@ui bool onViewProfileCardPointer(AppPointerEvent event);
+}
+
+class VpnViewButtonAction implements IButtonAction {
+	private IVpnViewHost host;
+	private int kind;
+
+	public VpnViewButtonAction(IVpnViewHost host, int kind) {
+		self.host = host;
+		self.kind = kind;
+	}
+
+	public @ui void invoke() {
+		if (self.kind == 0) { self.host.onViewSettingsClicked(); }
+		else if (self.kind == 1) { self.host.onViewServerPickerClicked(); }
+		else if (self.kind == 2) { self.host.onViewChangeClicked(); }
+		else if (self.kind == 3) { self.host.onViewLeakCheckClicked(); }
+		else if (self.kind == 4) { self.host.onViewCopyErrorClicked(); }
+		else { self.host.onViewDismissErrorClicked(); }
+	}
+}
+
+class VpnHeroPointerBridge implements IViewPointerHandler {
+	private VpnHeroCard card;
+
+	public VpnHeroPointerBridge(VpnHeroCard card) { self.card = card; }
+
+	public @ui bool pointer(AppPointerEvent event) { return self.card.onSettingsPointer(event); }
+}
+
+class VpnProfilePointerBridge implements IViewPointerHandler {
+	private VpnProfileCard card;
+	private int kind;
+
+	public VpnProfilePointerBridge(VpnProfileCard card, int kind) {
+		self.card = card;
+		self.kind = kind;
+	}
+
+	public @ui bool pointer(AppPointerEvent event) {
+		if (self.kind == 0) { return self.card.onChangePointer(event); }
+		if (self.kind == 1) { return self.card.onServerPickerPointer(event); }
+		return self.card.onCardPointer(event);
+	}
+}
+
+class VpnErrorPointerBridge implements IViewPointerHandler {
+	private VpnErrorBanner banner;
+	private bool isCopy;
+
+	public VpnErrorPointerBridge(VpnErrorBanner banner, bool isCopy) {
+		self.banner = banner;
+		self.isCopy = isCopy;
+	}
+
+	public @ui bool pointer(AppPointerEvent event) { return self.isCopy ? self.banner.onCopyPointer(event) : self.banner.onDismissPointer(event); }
+}
+
+/// Top status hero card displaying shield icon, live state/amber spinner,
+/// uptime + live RX/TX telemetry subtitle, verified Kill Switch badge, and Settings trigger.
+class VpnHeroCard {
+	private IPanel card;
+	private IImageView shieldView;
+	private IPanel statusDot;
+	private ILabel statusTitle;
+	private IProgressIndicator statusSpinner;
+	private ILabel statusSubtitle;
+	private IPanel killSwitchBadge;
+	private IImageView killSwitchIcon;
+	private IPanel settingsSurface;
+	private IImageView settingsIcon;
+	private IButton settingsButton;
+	private ShieldIcons icons;
+	private bool settingsOpen = false;
+	private bool settingsHovered = false;
+	private bool settingsPressed = false;
+	private bool settingsIconHoveredRendered = false;
+	private bool settingsIconInitialized = false;
+	private int killSwitchIconMode = -1;
+	private ShieldTone renderedShieldTone = SHIELD_TONE_DISCONNECTED;
+	private RGBA renderedDotColor = RGBA(142, 149, 162, 255);
+	private bool shieldInitialized = false;
+	public double spinnerBoxX = 0.0;
+	public double spinnerBoxY = 0.0;
+	public double settingsAnchorX = 0.0;
+	public double settingsAnchorY = 0.0;
+	public double settingsAnchorW = 24.0;
+	public double settingsAnchorH = 24.0;
+
+	public VpnHeroCard(ShieldIcons icons) {
+		self.icons = icons;
+		self.card = GUI.createPanel(RGBA(32, 35, 41, 255), 10.0);
+		self.card.setBorder(RGBA(46, 50, 59, 255), 1.0);
+		self.shieldView = GUI.createImageView();
+		self.shieldView.setAccessibilityLabel("VPN status shield");
+		self.statusDot = GUI.createPanel(RGBA(142, 149, 162, 255), 4.0);
+		self.statusTitle = GUI.createLabel("Not connected");
+		self.statusTitle.setFont(18.0, true);
+		self.statusTitle.setTextColor(RGBA(242, 244, 248, 255));
+
+		self.statusSpinner = GUI.createProgressIndicator();
+		self.statusSpinner.setAccessibilityLabel("Connecting activity indicator");
+		self.statusSpinner.setColor(RGBA(255, 206, 98, 255));
+		self.statusSpinner.setVisible(false);
+		self.statusSpinner.setRunning(false);
+
+		self.statusSubtitle = GUI.createLabel("Select a WireGuard file to begin");
+		self.statusSubtitle.setFont(12.5, false);
+		self.statusSubtitle.setMonospacedDigits(true);
+		self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+
+		self.killSwitchBadge = GUI.createPanel(RGBA(52, 199, 89, 34), 6.0);
+		self.killSwitchBadge.setBorder(RGBA(52, 199, 89, 108), 1.0);
+		self.killSwitchBadge.setToolTip("Kill Switch enabled: blocks traffic if tunnel drops");
+		self.killSwitchBadge.setAccessibilityLabel("Kill Switch active");
+		self.killSwitchBadge.setVisible(false);
+		self.killSwitchIcon = GUI.createImageView();
+		self.killSwitchIcon.setImage(icons.lockEnabled);
+		self.killSwitchBadge.attach(self.killSwitchIcon);
+
+		self.settingsSurface = GUI.createPanel(RGBA(48, 53, 63, 255), 6.0);
+		self.settingsSurface.setBorder(RGBA(78, 85, 99, 255), 1.0);
+		self.settingsIcon = GUI.createImageView();
+		self.settingsIcon.setImage(icons.gearNormal);
+		self.settingsSurface.attach(self.settingsIcon);
+
+		self.settingsButton = GUI.createButton("");
+		self.settingsButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.settingsButton.setBordered(false);
+		self.settingsButton.setTransparent(true);
+		self.settingsButton.setCursor(VIEW_CURSOR_POINTER);
+		self.settingsButton.setToolTip(f"VPN Settings and Kill Switch ({VpnMenuBuilder.shortcutText(",")})");
+		self.settingsButton.setAccessibilityLabel("VPN Settings");
+
+		self.card.attach(self.shieldView);
+		self.card.attach(self.statusDot);
+		self.card.attach(self.statusTitle);
+		self.card.attach(self.statusSpinner);
+		self.card.attach(self.statusSubtitle);
+		self.card.attach(self.killSwitchBadge);
+		self.card.attach(self.settingsSurface);
+		self.card.attach(self.settingsButton);
+	}
+
+	public IView view() { return self.card; }
+
+	public void bindHandlers(IVpnViewHost host, CallbackScope actions) {
+		self.settingsButton.onAction(VpnViewButtonAction(host, 0), actions);
+		self.settingsButton.onPointer(VpnHeroPointerBridge(self), actions);
+	}
+
+	public bool isSpinnerRunning() { return self.statusSpinner.isRunning(); }
+
+	public bool isSpinnerVisible() { return self.statusSpinner.isVisible(); }
+
+	public ShieldTone badgeTone() { return self.renderedShieldTone; }
+
+	public RGBA dotColor() { return self.renderedDotColor; }
+
+	public string titleText() { return self.statusTitle.text(); }
+
+	public string subtitleText() { return self.statusSubtitle.text(); }
+
+	public @ui void stopSpinner() { self.statusSpinner.setRunning(false); }
+
+	public @ui void invalidateIcons(ShieldIcons nextIcons) {
+		self.icons = nextIcons;
+		self.shieldInitialized = false;
+		self.settingsIconInitialized = false;
+		self.killSwitchIconMode = -1;
+	}
+
+	public @ui bool onSettingsPointer(AppPointerEvent event) {
+		if (event.action == APP_POINTER_ENTERED) { self.settingsHovered = true; self.styleSettings(self.settingsOpen); }
+		else if (event.action == APP_POINTER_EXITED) { self.settingsHovered = false; self.settingsPressed = false; self.styleSettings(self.settingsOpen); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.settingsPressed = true; self.styleSettings(self.settingsOpen); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.settingsPressed = false; self.styleSettings(self.settingsOpen); }
+		return false;
+	}
+
+	public @ui void styleSettings(bool open) {
+		self.settingsOpen = open;
+		VpnChromeStyler.styleSettings(self.settingsSurface, open, self.settingsHovered, self.settingsPressed);
+		bool bright = open || self.settingsHovered || self.settingsPressed;
+		if (!self.settingsIconInitialized || self.settingsIconHoveredRendered != bright) {
+			self.settingsIcon.setImage(bright ? self.icons.gearHovered : self.icons.gearNormal);
+			self.settingsIconHoveredRendered = bright;
+			self.settingsIconInitialized = true;
+		}
+	}
+
+	public @ui void updateSubtitle(VpnUiPhase current, KillSwitchStatus ksStatus, bool ksDesired, TunnelMetrics metrics, long long connectedSinceEpoch, bool hasError) {
+		if (current == VPN_UI_CONNECTED) {
+			long long elapsedSec = 0LL;
+			if (connectedSinceEpoch > 0LL) {
+				long long delta = DateTime.nowUtc().toUnix() - connectedSinceEpoch;
+				if (delta > 0LL) { elapsedSec = delta; }
+			}
+			string up = WireGuardProfile.formatUptime(elapsedSec);
+			if (metrics.available) {
+				string rx = WireGuardProfile.formatTransferBytes(metrics.rxBytes);
+				string tx = WireGuardProfile.formatTransferBytes(metrics.txBytes);
+				self.statusSubtitle.setText(f"Protected · {up} · ↓ {rx} ↑ {tx}");
+			} else {
+				self.statusSubtitle.setText(f"Protected · {up}");
+			}
+			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+		} else if (current == VPN_UI_CONNECTING) {
+			self.statusSubtitle.setText("Establishing WireGuard handshake…");
+			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+		} else if (current == VPN_UI_RECONNECTING) {
+			self.statusSubtitle.setText("Switching WireGuard tunnel…");
+			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+		} else if (current == VPN_UI_DISCONNECTING) {
+			self.statusSubtitle.setText("Closing WireGuard tunnel…");
+			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+		} else if (hasError) {
+			self.statusSubtitle.setText("Last action failed");
+			self.statusSubtitle.setTextColor(RGBA(235, 158, 152, 255));
+		} else if (current == VPN_UI_DISCONNECTED) {
+			KillSwitchPresentation pres = KillSwitchPresentation.fromStatus(ksStatus, ksDesired);
+			self.statusSubtitle.setText(pres.disconnectedSubtitle);
+			if (pres.showArmedBadge) { self.statusSubtitle.setTextColor(RGBA(116, 224, 142, 255)); }
+			else if (pres.showWarningBadge) { self.statusSubtitle.setTextColor(RGBA(245, 166, 35, 255)); }
+			else { self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255)); }
+		} else {
+			self.statusSubtitle.setText("Select a WireGuard file to begin");
+			self.statusSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+		}
+	}
+
+	public @ui bool render(VpnUiPhase current, KillSwitchStatus ksStatus, bool ksDesired, TunnelMetrics metrics, long long connectedSinceEpoch, bool showError, bool settingsOpen, ShieldIcons icons) {
+		self.icons = icons;
+		ShieldTone tone = SHIELD_TONE_DISCONNECTED;
+		RGBA dotColor = RGBA(142, 149, 162, 255);
+		RGBA heroBorder = RGBA(46, 50, 59, 255);
+		bool spinning = false;
+		if (current == VPN_UI_CONNECTED) {
+			tone = SHIELD_TONE_CONNECTED;
+			dotColor = RGBA(52, 199, 89, 255);
+			heroBorder = RGBA(52, 199, 89, 76);
+			self.statusTitle.setText("Connected");
+		} else if (current == VPN_UI_CONNECTING) {
+			tone = SHIELD_TONE_CONNECTING;
+			dotColor = RGBA(245, 166, 35, 255);
+			heroBorder = RGBA(245, 166, 35, 76);
+			spinning = true;
+			self.statusTitle.setText("Connecting…");
+		} else if (current == VPN_UI_RECONNECTING) {
+			tone = SHIELD_TONE_CONNECTING;
+			dotColor = RGBA(245, 166, 35, 255);
+			heroBorder = RGBA(245, 166, 35, 76);
+			spinning = true;
+			self.statusTitle.setText("Reconnecting…");
+		} else if (current == VPN_UI_DISCONNECTING) {
+			tone = SHIELD_TONE_CONNECTING;
+			dotColor = RGBA(245, 166, 35, 255);
+			heroBorder = RGBA(245, 166, 35, 76);
+			spinning = true;
+			self.statusTitle.setText("Disconnecting…");
+		} else {
+			if (showError) {
+				tone = SHIELD_TONE_ERROR;
+				dotColor = RGBA(235, 87, 80, 255);
+				heroBorder = RGBA(255, 69, 58, 72);
+			}
+			self.statusTitle.setText("Not connected");
+		}
+		if (!self.shieldInitialized || self.renderedShieldTone != tone) {
+			self.shieldView.setImage(icons.heroFor(tone));
+			self.renderedShieldTone = tone;
+			self.shieldInitialized = true;
+		}
+		self.renderedDotColor = dotColor;
+		self.statusDot.setFill(dotColor);
+		self.card.setBorder(heroBorder, 1.0);
+		self.statusSpinner.setVisible(spinning);
+		KillSwitchPresentation ksPres = KillSwitchPresentation.fromStatus(ksStatus, ksDesired);
+		bool ksArmed = ksPres.showArmedBadge;
+		bool ksWarn = ksPres.showWarningBadge;
+		int desiredHeroMode = ksArmed ? 1 : (ksWarn ? 2 : 0);
+		self.killSwitchBadge.setVisible(ksArmed || ksWarn);
+		if (ksArmed) {
+			self.killSwitchBadge.setFill(RGBA(52, 199, 89, 34));
+			self.killSwitchBadge.setBorder(RGBA(52, 199, 89, 108), 1.0);
+			self.killSwitchBadge.setToolTip(f"Kill Switch armed ({ksStatus.backend}): OS firewall blocks non-VPN traffic");
+			self.killSwitchBadge.setAccessibilityLabel("Kill Switch armed");
+		} else if (ksWarn) {
+			self.killSwitchBadge.setFill(RGBA(245, 166, 35, 34));
+			self.killSwitchBadge.setBorder(RGBA(245, 166, 35, 130), 1.0);
+			self.killSwitchBadge.setToolTip("Kill Switch: Helper Required (Off)");
+			self.killSwitchBadge.setAccessibilityLabel("Kill Switch helper required");
+		}
+		if (self.killSwitchIconMode != desiredHeroMode && desiredHeroMode != 0) {
+			self.killSwitchIcon.setImage(ksArmed ? icons.lockEnabled : icons.lockWarning);
+			self.killSwitchIconMode = desiredHeroMode;
+		}
+		self.styleSettings(settingsOpen);
+		self.updateSubtitle(current, ksStatus, ksDesired, metrics, connectedSinceEpoch, showError);
+		return spinning;
+	}
+
+	public @ui void applySpinnerRunning(bool spinning) { self.statusSpinner.setRunning(spinning); }
+
+	public @ui void layout(double x, double y, double w, double h) {
+		self.card.arrange(x, y, w, h);
+		double innerW = w - 2.0;
+		double innerH = h - 2.0;
+		self.shieldView.arrange(14.0, Math.floor((innerH - 36.0) * 0.5), 36.0, 36.0);
+
+		double settingsSize = 24.0;
+		double settingsX = innerW - 12.0 - settingsSize;
+		double settingsY = Math.floor((innerH - settingsSize) * 0.5);
+		self.settingsSurface.arrange(settingsX, settingsY, settingsSize, settingsSize);
+		self.settingsIcon.arrange(5.0, 5.0, 12.0, 12.0);
+		self.settingsButton.arrange(settingsX, settingsY, settingsSize, settingsSize);
+		self.settingsAnchorX = x + 1.0 + settingsX;
+		self.settingsAnchorY = y + 1.0 + settingsY;
+		self.settingsAnchorW = settingsSize;
+		self.settingsAnchorH = settingsSize;
+
+		double heroRightEdge = settingsX - 8.0;
+		if (self.killSwitchBadge.isVisible()) {
+			double badgeSize = 22.0;
+			double badgeX = settingsX - 6.0 - badgeSize;
+			double badgeY = Math.floor((innerH - badgeSize) * 0.5);
+			self.killSwitchBadge.arrange(badgeX, badgeY, badgeSize, badgeSize);
+			self.killSwitchIcon.arrange(4.0, 4.0, 12.0, 12.0);
+			heroRightEdge = badgeX - 8.0;
+		}
+
+		double heroTextX = 63.0;
+		double heroTextW = heroRightEdge - heroTextX;
+		if (heroTextW < 80.0) { heroTextW = 80.0; }
+		double heroBlockTop = Math.floor((innerH - 42.0) * 0.5);
+		self.statusDot.arrange(heroTextX, heroBlockTop + 8.0, 8.0, 8.0);
+
+		bool spinning = self.statusSpinner.isVisible();
+		double titleX = heroTextX + 15.0;
+		double maxTitleW = heroTextW - 15.0 - (spinning ? 24.0 : 0.0);
+		if (maxTitleW < 40.0) { maxTitleW = 40.0; }
+		self.statusTitle.arrange(titleX, heroBlockTop, maxTitleW, 22.0);
+		double measuredTitleW = Math.ceil(self.statusTitle.fittingWidth());
+		if (measuredTitleW > maxTitleW) { measuredTitleW = maxTitleW; }
+		double spinLocalX = titleX + measuredTitleW + 8.0;
+		double spinLocalY = heroBlockTop + 3.0;
+		self.statusSpinner.arrange(spinLocalX, spinLocalY, 16.0, 16.0);
+		self.spinnerBoxX = x + 1.0 + spinLocalX;
+		self.spinnerBoxY = y + 1.0 + spinLocalY;
+		self.statusSubtitle.arrange(heroTextX, heroBlockTop + 24.0, heroTextW, 18.0);
+	}
+}
+
+/// WireGuard profile inspection card showing Endpoint, Tunnel IP, DNS, Routing,
+/// and live Link / Leak-Check status with Server Picker and Change triggers.
+class VpnProfileCard {
+	private IPanel card;
+	private ILabel profileNameLabel;
+	private IPanel pickerSurface;
+	private IImageView pickerIcon;
+	private IButton pickerButton;
+	private IPanel changeSurface;
+	private IImageView changeIcon;
+	private ILabel changeLabel;
+	private IButton changeButton;
+	private IPanel divider;
+	private ILabel endpointKey;
+	private ILabel endpointVal;
+	private ILabel addressKey;
+	private ILabel addressVal;
+	private ILabel dnsKey;
+	private ILabel dnsVal;
+	private ILabel routingKey;
+	private ILabel routingVal;
+	private ILabel linkKey;
+	private ILabel linkVal;
+	private IPanel leakCheckSurface;
+	private ILabel leakCheckLabel;
+	private IButton leakCheckButton;
+	private ILabel emptyTitle;
+	private ILabel emptyBody;
+	private ShieldIcons icons;
+	private IVpnViewHost? hostRef = null;
+	private VpnUiPhase cachedPhase = VPN_UI_FIRST_RUN;
+	private bool pickerOpen = false;
+	private bool changeHovered = false;
+	private bool changePressed = false;
+	private bool changeIconEnabledRendered = true;
+	private bool changeIconInitialized = false;
+	private bool pickerHovered = false;
+	private bool pickerPressed = false;
+	private bool pickerIconEnabledRendered = true;
+	private bool pickerIconInitialized = false;
+	public double pickerAnchorX = 0.0;
+	public double pickerAnchorY = 0.0;
+	public double pickerAnchorW = 24.0;
+	public double pickerAnchorH = 24.0;
+
+	private ILabel makeKeyLabel(string text) {
+		var label = GUI.createLabel(text);
+		label.setFont(12.0, false);
+		label.setTextColor(RGBA(130, 138, 152, 255));
+		return label;
+	}
+
+	private ILabel makeValueLabel(bool tabular) {
+		var label = GUI.createLabel("Not specified");
+		label.setFont(12.0, false);
+		if (tabular) { label.setMonospacedDigits(true); }
+		label.setAlignment(TEXT_ALIGN_TRAILING);
+		label.setTextColor(RGBA(220, 224, 234, 255));
+		label.setWrapping(false);
+		return label;
+	}
+
+	public VpnProfileCard(ShieldIcons icons) {
+		self.icons = icons;
+		self.card = GUI.createPanel(RGBA(32, 35, 41, 255), 10.0);
+		self.card.setBorder(RGBA(46, 50, 59, 255), 1.0);
+		self.profileNameLabel = GUI.createLabel("");
+		self.profileNameLabel.setFont(14.0, true);
+		self.profileNameLabel.setTextColor(RGBA(242, 244, 248, 255));
+		self.profileNameLabel.setWrapping(false);
+
+		self.pickerSurface = GUI.createPanel(RGBA(54, 59, 69, 255), 6.0);
+		self.pickerSurface.setBorder(RGBA(88, 95, 110, 255), 1.0);
+		self.pickerIcon = GUI.createImageView();
+		self.pickerIcon.setImage(icons.chevronNormal);
+		self.pickerSurface.attach(self.pickerIcon);
+		self.pickerButton = GUI.createButton("");
+		self.pickerButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.pickerButton.setBordered(false);
+		self.pickerButton.setTransparent(true);
+		self.pickerButton.setCursor(VIEW_CURSOR_POINTER);
+		self.pickerButton.setToolTip(f"Switch WireGuard server profile ({VpnMenuBuilder.shortcutText("P")})");
+		self.pickerButton.setAccessibilityLabel("Switch server profile");
+
+		self.changeSurface = GUI.createPanel(RGBA(56, 61, 71, 255), 6.0);
+		self.changeSurface.setBorder(RGBA(90, 97, 112, 255), 1.0);
+		self.changeIcon = GUI.createImageView();
+		self.changeIcon.setImage(icons.folderEnabled);
+		self.changeLabel = GUI.createLabel("Change…");
+		self.changeLabel.setFont(12.0, false);
+		self.changeLabel.setTextColor(RGBA(236, 240, 248, 255));
+		self.changeLabel.setWrapping(false);
+		self.changeSurface.attach(self.changeIcon);
+		self.changeSurface.attach(self.changeLabel);
+		self.changeButton = GUI.createButton("Change…");
+		self.changeButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.changeButton.setFont(12.0);
+		self.changeButton.setCentered(true);
+		self.changeButton.setBordered(false);
+		self.changeButton.setTransparent(true);
+		self.changeButton.setCursor(VIEW_CURSOR_POINTER);
+		self.changeButton.setToolTip(f"Choose WireGuard configuration files ({VpnMenuBuilder.shortcutText("O")})");
+		self.changeButton.setAccessibilityLabel("Change WireGuard configuration");
+
+		self.divider = GUI.createPanel(RGBA(46, 50, 59, 255), 0.0);
+		self.endpointKey = self.makeKeyLabel("Endpoint");
+		self.endpointVal = self.makeValueLabel(true);
+		self.addressKey = self.makeKeyLabel("Tunnel IP");
+		self.addressVal = self.makeValueLabel(true);
+		self.dnsKey = self.makeKeyLabel("DNS");
+		self.dnsVal = self.makeValueLabel(true);
+		self.routingKey = self.makeKeyLabel("Routing");
+		self.routingVal = self.makeValueLabel(false);
+		self.linkKey = self.makeKeyLabel("Link");
+		self.linkVal = self.makeValueLabel(true);
+
+		self.leakCheckSurface = GUI.createPanel(RGBA(48, 53, 63, 255), 5.0);
+		self.leakCheckSurface.setBorder(RGBA(78, 85, 99, 255), 1.0);
+		self.leakCheckLabel = GUI.createLabel("Check");
+		self.leakCheckLabel.setFont(10.5, true);
+		self.leakCheckLabel.setAlignment(TEXT_ALIGN_CENTER);
+		self.leakCheckLabel.setTextColor(RGBA(220, 224, 234, 255));
+		self.leakCheckSurface.attach(self.leakCheckLabel);
+		self.leakCheckButton = GUI.createButton("Check");
+		self.leakCheckButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.leakCheckButton.setBordered(false);
+		self.leakCheckButton.setTransparent(true);
+		self.leakCheckButton.setCursor(VIEW_CURSOR_POINTER);
+		self.leakCheckButton.setToolTip(f"Run routing & DNS leak check ({VpnMenuBuilder.shortcutText("L")})");
+		self.leakCheckButton.setAccessibilityLabel("Run routing and DNS leak check");
+
+		self.emptyTitle = GUI.createLabel("No WireGuard profile");
+		self.emptyTitle.setFont(14.0, true);
+		self.emptyTitle.setTextColor(RGBA(242, 244, 248, 255));
+		self.emptyBody = GUI.createLabel("Import a .conf file or paste from clipboard to begin.");
+		self.emptyBody.setFont(12.5, false);
+		self.emptyBody.setTextColor(RGBA(155, 163, 178, 255));
+		self.emptyBody.setWrapping(true);
+
+		self.card.attach(self.profileNameLabel);
+		self.card.attach(self.pickerSurface);
+		self.card.attach(self.pickerButton);
+		self.card.attach(self.changeSurface);
+		self.card.attach(self.changeButton);
+		self.card.attach(self.divider);
+		self.card.attach(self.endpointKey);
+		self.card.attach(self.endpointVal);
+		self.card.attach(self.addressKey);
+		self.card.attach(self.addressVal);
+		self.card.attach(self.dnsKey);
+		self.card.attach(self.dnsVal);
+		self.card.attach(self.routingKey);
+		self.card.attach(self.routingVal);
+		self.card.attach(self.linkKey);
+		self.card.attach(self.linkVal);
+		self.card.attach(self.leakCheckSurface);
+		self.card.attach(self.leakCheckButton);
+		self.card.attach(self.emptyTitle);
+		self.card.attach(self.emptyBody);
+	}
+
+	public IView view() { return self.card; }
+
+	public void bindHandlers(IVpnViewHost host, CallbackScope actions) {
+		self.hostRef = host;
+		self.pickerButton.onAction(VpnViewButtonAction(host, 1), actions);
+		self.pickerButton.onPointer(VpnProfilePointerBridge(self, 1), actions);
+		self.changeButton.onAction(VpnViewButtonAction(host, 2), actions);
+		self.changeButton.onPointer(VpnProfilePointerBridge(self, 0), actions);
+		self.leakCheckButton.onAction(VpnViewButtonAction(host, 3), actions);
+		self.card.onPointer(VpnProfilePointerBridge(self, 2), actions);
+	}
+
+	public @ui void invalidateIcons(ShieldIcons nextIcons) {
+		self.icons = nextIcons;
+		self.changeIconInitialized = false;
+		self.pickerIconInitialized = false;
+	}
+
+	public @ui bool onCardPointer(AppPointerEvent event) {
+		var h = self.hostRef;
+		return h != null ? h.onViewProfileCardPointer(event) : false;
+	}
+
+	public @ui bool onChangePointer(AppPointerEvent event) {
+		if (self.cachedPhase != VPN_UI_DISCONNECTED) {
+			self.changeHovered = false;
+			self.changePressed = false;
+			self.styleChange();
+			return false;
+		}
+		if (event.action == APP_POINTER_ENTERED) { self.changeHovered = true; self.styleChange(); }
+		else if (event.action == APP_POINTER_EXITED) { self.changeHovered = false; self.changePressed = false; self.styleChange(); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.changePressed = true; self.styleChange(); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.changePressed = false; self.styleChange(); }
+		return false;
+	}
+
+	public @ui bool onServerPickerPointer(AppPointerEvent event) {
+		bool enabled = self.cachedPhase == VPN_UI_DISCONNECTED || self.cachedPhase == VPN_UI_CONNECTED;
+		if (!enabled) {
+			self.pickerHovered = false;
+			self.pickerPressed = false;
+			self.stylePicker(self.pickerOpen);
+			return false;
+		}
+		if (event.action == APP_POINTER_ENTERED) { self.pickerHovered = true; self.stylePicker(self.pickerOpen); }
+		else if (event.action == APP_POINTER_EXITED) { self.pickerHovered = false; self.pickerPressed = false; self.stylePicker(self.pickerOpen); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.pickerPressed = true; self.stylePicker(self.pickerOpen); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.pickerPressed = false; self.stylePicker(self.pickerOpen); }
+		return false;
+	}
+
+	public @ui void styleChange() {
+		bool enabled = self.cachedPhase == VPN_UI_DISCONNECTED;
+		VpnChromeStyler.styleChange(self.changeSurface, self.changeLabel, self.changeButton, enabled, self.changeHovered, self.changePressed);
+		if (!self.changeIconInitialized || self.changeIconEnabledRendered != enabled) {
+			self.changeIcon.setImage(enabled ? self.icons.folderEnabled : self.icons.folderDisabled);
+			self.changeIconEnabledRendered = enabled;
+			self.changeIconInitialized = true;
+		}
+	}
+
+	public @ui void stylePicker(bool open) {
+		self.pickerOpen = open;
+		bool enabled = self.cachedPhase == VPN_UI_DISCONNECTED || self.cachedPhase == VPN_UI_CONNECTED;
+		VpnChromeStyler.stylePicker(self.pickerSurface, self.pickerButton, enabled, open, self.pickerHovered, self.pickerPressed);
+		if (!self.pickerIconInitialized || self.pickerIconEnabledRendered != enabled) {
+			self.pickerIcon.setImage(enabled ? self.icons.chevronNormal : self.icons.chevronDisabled);
+			self.pickerIconEnabledRendered = enabled;
+			self.pickerIconInitialized = true;
+		}
+	}
+
+	public @ui void render(VpnUiPhase current, WireGuardProfile profile, TunnelMetrics metrics, LeakCheckResult leak, bool leakInFlight, bool pickerOpen, ShieldIcons icons) {
+		self.cachedPhase = current;
+		self.icons = icons;
+		bool configured = profile.configured();
+		self.profileNameLabel.setVisible(configured);
+		self.pickerSurface.setVisible(configured);
+		self.pickerButton.setVisible(configured);
+		self.changeSurface.setVisible(configured);
+		self.changeButton.setVisible(configured);
+		self.divider.setVisible(configured);
+		self.endpointKey.setVisible(configured);
+		self.endpointVal.setVisible(configured);
+		self.addressKey.setVisible(configured);
+		self.addressVal.setVisible(configured);
+		self.dnsKey.setVisible(configured);
+		self.dnsVal.setVisible(configured);
+		self.routingKey.setVisible(configured);
+		self.routingVal.setVisible(configured);
+		self.linkKey.setVisible(configured);
+		self.linkVal.setVisible(configured);
+		self.leakCheckSurface.setVisible(configured);
+		self.leakCheckButton.setVisible(configured);
+		self.emptyTitle.setVisible(!configured);
+		self.emptyBody.setVisible(!configured);
+		if (!configured) {
+			self.profileNameLabel.setToolTip("");
+			self.routingVal.setToolTip("");
+			return;
+		}
+		self.profileNameLabel.setText(profile.name);
+		self.profileNameLabel.setToolTip(profile.path);
+		self.endpointVal.setText(profile.endpoint);
+		self.addressVal.setText(profile.address);
+		self.dnsVal.setText(profile.hasDns ? profile.dns : "System default");
+		self.routingVal.setText(profile.routing);
+		self.routingVal.setToolTip(profile.routingToolTip);
+
+		if (leakInFlight) {
+			self.linkVal.setText("Checking route & DNS…");
+			self.linkVal.setTextColor(RGBA(245, 166, 35, 255));
+			self.linkVal.setToolTip("Running OS routing & DNS leak check");
+		} else if (leak.completed && (leak.dnsLeakDetected || leak.routeLeakDetected)) {
+			self.linkVal.setText(leak.dnsLeakDetected ? "DNS leak warning" : "Route leak warning");
+			self.linkVal.setTextColor(RGBA(255, 105, 97, 255));
+			self.linkVal.setToolTip(leak.summary);
+		} else if (current == VPN_UI_CONNECTED && metrics.available) {
+			long long ageSec = metrics.latestHandshakeEpoch > 0LL ? (DateTime.nowUtc().toUnix() - metrics.latestHandshakeEpoch) : -1LL;
+			string hs = WireGuardProfile.formatHandshakeAge(ageSec, metrics.latestHandshakeEpoch > 0LL);
+			string prefix = leak.completed && leak.ok ? "Verified · " : "";
+			self.linkVal.setText(f"{prefix}HS {hs}");
+			bool stale = metrics.latestHandshakeEpoch > 0LL && ageSec > 180LL;
+			self.linkVal.setTextColor(stale ? RGBA(245, 166, 35, 255) : (leak.completed && leak.ok ? RGBA(116, 224, 142, 255) : RGBA(220, 224, 234, 255)));
+			string rx = WireGuardProfile.formatTransferBytes(metrics.rxBytes);
+			string tx = WireGuardProfile.formatTransferBytes(metrics.txBytes);
+			string tip = f"RX {rx} · TX {tx} · Handshake {hs}";
+			if (leak.completed) { tip = f"{tip} · {leak.summary}"; }
+			self.linkVal.setToolTip(tip);
+		} else if (leak.completed) {
+			self.linkVal.setText(leak.ok ? "No leaks" : "Direct egress");
+			self.linkVal.setTextColor(leak.ok ? RGBA(116, 224, 142, 255) : RGBA(155, 163, 178, 255));
+			self.linkVal.setToolTip(leak.summary);
+		} else {
+			self.linkVal.setText(current == VPN_UI_CONNECTED ? "Active" : "Idle");
+			self.linkVal.setTextColor(RGBA(155, 163, 178, 255));
+			self.linkVal.setToolTip("Click Check to inspect live OS egress route and DNS resolvers");
+		}
+		self.leakCheckLabel.setText(leakInFlight ? "…" : "Check");
+		self.leakCheckButton.setEnabled(!leakInFlight);
+
+		bool canChange = current == VPN_UI_DISCONNECTED;
+		bool canSwitch = current == VPN_UI_DISCONNECTED || current == VPN_UI_CONNECTED;
+		self.pickerButton.setEnabled(canSwitch);
+		self.pickerButton.setToolTip(canSwitch ? f"Switch WireGuard server profile ({VpnMenuBuilder.shortcutText("P")})" : "Wait for current tunnel transition to finish");
+		self.stylePicker(pickerOpen);
+		self.changeButton.setEnabled(canChange);
+		string changeTip = f"Choose WireGuard configuration files ({VpnMenuBuilder.shortcutText("O")})";
+		if (current == VPN_UI_CONNECTING || current == VPN_UI_RECONNECTING) { changeTip = "Cancel the connection attempt before changing configuration"; }
+		else if (!canChange) { changeTip = "Disconnect the tunnel before choosing a new file, or use the server switcher"; }
+		self.changeButton.setToolTip(changeTip);
+		self.styleChange();
+	}
+
+	public @ui void layout(double x, double y, double w, double h, bool configured) {
+		self.card.arrange(x, y, w, h);
+		double innerW = w - 2.0;
+		double innerH = h - 2.0;
+		double padX = 15.0;
+		double usableW = innerW - padX * 2.0;
+		if (!configured) {
+			double blockTop = Math.floor((innerH - 58.0) * 0.5);
+			if (blockTop < 12.0) { blockTop = 12.0; }
+			self.emptyTitle.arrange(padX, blockTop, usableW, 20.0);
+			self.emptyBody.arrange(padX, blockTop + 26.0, usableW, 36.0);
+			self.pickerAnchorX = x + 1.0 + padX;
+			self.pickerAnchorY = y + 1.0 + blockTop;
+			self.pickerAnchorW = 80.0;
+			self.pickerAnchorH = 24.0;
+			return;
+		}
+		bool compact = innerH < 176.0;
+		double padY = compact ? 8.0 : 12.0;
+		double headerH = 24.0;
+		double dividerGap = compact ? 5.0 : 7.0;
+		double dividerY = padY + headerH + dividerGap;
+		double rowsGap = compact ? 5.0 : 9.0;
+		double rowsStartY = dividerY + 1.0 + rowsGap;
+		double rowH = compact ? 16.0 : 18.0;
+		double remainingH = innerH - rowsStartY - padY;
+		double rowPitch = remainingH > rowH * 5.0 ? Math.floor((remainingH - rowH) / 4.0) : (rowH + 3.0);
+		if (rowPitch > 25.0) { rowPitch = 25.0; }
+		if (rowPitch < rowH + 2.0) { rowPitch = rowH + 2.0; }
+
+		double changeLblFitW = Math.ceil(self.changeLabel.fittingWidth());
+		double changeW = changeLblFitW + 34.0;
+		if (changeW < 84.0) { changeW = 84.0; }
+		if (changeW > 108.0) { changeW = 108.0; }
+		double changeH = 24.0;
+		double changeX = padX + usableW - changeW;
+		double changeY = padY + Math.floor((headerH - changeH) * 0.5);
+		self.changeSurface.arrange(changeX, changeY, changeW, changeH);
+		self.changeIcon.arrange(8.0, Math.floor((changeH - 2.0 - 13.0) * 0.5), 13.0, 13.0);
+		self.changeLabel.arrange(25.0, Math.floor((changeH - 2.0 - 18.0) * 0.5), changeW - 33.0, 18.0);
+		self.changeButton.arrange(changeX, changeY, changeW, changeH);
+
+		double pickerW = 24.0;
+		double pickerX = changeX - 6.0 - pickerW;
+		self.pickerSurface.arrange(pickerX, changeY, pickerW, changeH);
+		self.pickerIcon.arrange(5.0, 5.0, 12.0, 12.0);
+		self.pickerButton.arrange(pickerX, changeY, pickerW, changeH);
+		self.pickerAnchorX = x + 1.0 + pickerX;
+		self.pickerAnchorY = y + 1.0 + changeY;
+		self.pickerAnchorW = pickerW;
+		self.pickerAnchorH = changeH;
+
+		double nameW = pickerX - padX - 8.0;
+		if (nameW < 60.0) { nameW = 60.0; }
+		self.profileNameLabel.arrange(padX, padY + Math.floor((headerH - 20.0) * 0.5), nameW, 20.0);
+		self.divider.arrange(padX, dividerY, usableW, 1.0);
+
+		double keyW = 68.0;
+		double valX = padX + keyW + 8.0;
+		double valW = usableW - keyW - 8.0;
+		if (valW < 60.0) { valW = 60.0; }
+
+		self.endpointKey.arrange(padX, rowsStartY, keyW, rowH);
+		self.endpointVal.arrange(valX, rowsStartY, valW, rowH);
+		self.addressKey.arrange(padX, rowsStartY + rowPitch, keyW, rowH);
+		self.addressVal.arrange(valX, rowsStartY + rowPitch, valW, rowH);
+		self.dnsKey.arrange(padX, rowsStartY + rowPitch * 2.0, keyW, rowH);
+		self.dnsVal.arrange(valX, rowsStartY + rowPitch * 2.0, valW, rowH);
+		self.routingKey.arrange(padX, rowsStartY + rowPitch * 3.0, keyW, rowH);
+		self.routingVal.arrange(valX, rowsStartY + rowPitch * 3.0, valW, rowH);
+
+		double linkY = rowsStartY + rowPitch * 4.0;
+		double checkW = 48.0;
+		double checkH = rowH;
+		double checkX = padX + usableW - checkW;
+		double linkValW = checkX - valX - 6.0;
+		if (linkValW < 40.0) { linkValW = 40.0; }
+		self.linkKey.arrange(padX, linkY, keyW, rowH);
+		self.linkVal.arrange(valX, linkY, linkValW, rowH);
+		self.leakCheckSurface.arrange(checkX, linkY, checkW, checkH);
+		self.leakCheckLabel.arrange(2.0, Math.floor((checkH - 14.0) * 0.5), checkW - 4.0, 14.0);
+		self.leakCheckButton.arrange(checkX, linkY, checkW, checkH);
+	}
+}
+
+/// Non-destructive error banner with Copy and Dismiss buttons.
+class VpnErrorBanner {
+	private IPanel panel;
+	private ILabel headlineLabel;
+	private ILabel causeLabel;
+	private IPanel copySurface;
+	private ILabel copyLabel;
+	private IButton copyButton;
+	private IPanel dismissSurface;
+	private IImageView dismissIcon;
+	private IButton dismissButton;
+	private ShieldIcons icons;
+	private bool copyHovered = false;
+	private bool copyPressed = false;
+	private bool dismissHovered = false;
+	private bool dismissPressed = false;
+	private bool dismissIconHoveredRendered = false;
+	private bool dismissIconInitialized = false;
+
+	public VpnErrorBanner(ShieldIcons icons) {
+		self.icons = icons;
+		self.panel = GUI.createPanel(RGBA(255, 69, 58, 30), 8.0);
+		self.panel.setBorder(RGBA(255, 69, 58, 128), 1.0);
+		self.panel.setVisible(false);
+
+		self.headlineLabel = GUI.createLabel("Connection failed");
+		self.headlineLabel.setFont(12.0, true);
+		self.headlineLabel.setTextColor(RGBA(255, 105, 97, 255));
+		self.causeLabel = GUI.createLabel("");
+		self.causeLabel.setFont(11.5, false);
+		self.causeLabel.setTextColor(RGBA(255, 163, 158, 255));
+		self.causeLabel.setWrapping(true);
+
+		self.copySurface = GUI.createPanel(RGBA(255, 255, 255, 24), 6.0);
+		self.copySurface.setBorder(RGBA(255, 170, 164, 86), 1.0);
+		self.copyLabel = GUI.createLabel("Copy");
+		self.copyLabel.setFont(12.0, false);
+		self.copyLabel.setAlignment(TEXT_ALIGN_CENTER);
+		self.copyLabel.setTextColor(RGBA(255, 232, 230, 255));
+		self.copyLabel.setWrapping(false);
+		self.copySurface.attach(self.copyLabel);
+
+		self.copyButton = GUI.createButton("Copy");
+		self.copyButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.copyButton.setFont(12.0);
+		self.copyButton.setCentered(true);
+		self.copyButton.setBordered(false);
+		self.copyButton.setTransparent(true);
+		self.copyButton.setCursor(VIEW_CURSOR_POINTER);
+		self.copyButton.setToolTip("Copy error details to clipboard");
+		self.copyButton.setAccessibilityLabel("Copy error details");
+
+		self.dismissSurface = GUI.createPanel(RGBA(255, 255, 255, 24), 6.0);
+		self.dismissSurface.setBorder(RGBA(255, 170, 164, 86), 1.0);
+		self.dismissIcon = GUI.createImageView();
+		self.dismissIcon.setImage(icons.xmarkNormal);
+		self.dismissSurface.attach(self.dismissIcon);
+
+		self.dismissButton = GUI.createButton("");
+		self.dismissButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.dismissButton.setFont(12.0);
+		self.dismissButton.setBordered(false);
+		self.dismissButton.setTransparent(true);
+		self.dismissButton.setCursor(VIEW_CURSOR_POINTER);
+		self.dismissButton.setToolTip("Dismiss error (Esc)");
+		self.dismissButton.setAccessibilityLabel("Dismiss error");
+
+		self.panel.attach(self.headlineLabel);
+		self.panel.attach(self.causeLabel);
+		self.panel.attach(self.copySurface);
+		self.panel.attach(self.copyButton);
+		self.panel.attach(self.dismissSurface);
+		self.panel.attach(self.dismissButton);
+	}
+
+	public IView view() { return self.panel; }
+
+	public bool isVisible() { return self.panel.isVisible(); }
+
+	public void bindHandlers(IVpnViewHost host, CallbackScope actions) {
+		self.copyButton.onAction(VpnViewButtonAction(host, 4), actions);
+		self.copyButton.onPointer(VpnErrorPointerBridge(self, true), actions);
+		self.dismissButton.onAction(VpnViewButtonAction(host, 5), actions);
+		self.dismissButton.onPointer(VpnErrorPointerBridge(self, false), actions);
+	}
+
+	public @ui void invalidateIcons(ShieldIcons nextIcons) {
+		self.icons = nextIcons;
+		self.dismissIconInitialized = false;
+	}
+
+	public @ui bool onCopyPointer(AppPointerEvent event) {
+		if (event.action == APP_POINTER_ENTERED) { self.copyHovered = true; self.styleCopy(); }
+		else if (event.action == APP_POINTER_EXITED) { self.copyHovered = false; self.copyPressed = false; self.styleCopy(); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.copyPressed = true; self.styleCopy(); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.copyPressed = false; self.styleCopy(); }
+		return false;
+	}
+
+	public @ui bool onDismissPointer(AppPointerEvent event) {
+		if (event.action == APP_POINTER_ENTERED) { self.dismissHovered = true; self.styleDismiss(); }
+		else if (event.action == APP_POINTER_EXITED) { self.dismissHovered = false; self.dismissPressed = false; self.styleDismiss(); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.dismissPressed = true; self.styleDismiss(); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.dismissPressed = false; self.styleDismiss(); }
+		return false;
+	}
+
+	private @ui void styleCopy() {
+		if (self.copyPressed) {
+			self.copySurface.setFill(RGBA(255, 255, 255, 16));
+			self.copySurface.setBorder(RGBA(255, 170, 164, 72), 1.0);
+			self.copyLabel.setTextColor(RGBA(255, 214, 210, 255));
+		} else if (self.copyHovered) {
+			self.copySurface.setFill(RGBA(255, 255, 255, 40));
+			self.copySurface.setBorder(RGBA(255, 198, 192, 128), 1.0);
+			self.copyLabel.setTextColor(RGBA(255, 255, 255, 255));
+		} else {
+			self.copySurface.setFill(RGBA(255, 255, 255, 24));
+			self.copySurface.setBorder(RGBA(255, 170, 164, 86), 1.0);
+			self.copyLabel.setTextColor(RGBA(255, 232, 230, 255));
+		}
+	}
+
+	private @ui void styleDismiss() {
+		if (self.dismissPressed) {
+			self.dismissSurface.setFill(RGBA(255, 255, 255, 16));
+			self.dismissSurface.setBorder(RGBA(255, 170, 164, 72), 1.0);
+		} else if (self.dismissHovered) {
+			self.dismissSurface.setFill(RGBA(255, 255, 255, 40));
+			self.dismissSurface.setBorder(RGBA(255, 198, 192, 128), 1.0);
+		} else {
+			self.dismissSurface.setFill(RGBA(255, 255, 255, 24));
+			self.dismissSurface.setBorder(RGBA(255, 170, 164, 86), 1.0);
+		}
+		bool bright = self.dismissHovered && !self.dismissPressed;
+		if (!self.dismissIconInitialized || self.dismissIconHoveredRendered != bright) {
+			self.dismissIcon.setImage(bright ? self.icons.xmarkHovered : self.icons.xmarkNormal);
+			self.dismissIconHoveredRendered = bright;
+			self.dismissIconInitialized = true;
+		}
+	}
+
+	public @ui void render(NormalizedError? err, bool copiedFeedback, ShieldIcons icons) {
+		self.icons = icons;
+		if (err == null) {
+			self.panel.setVisible(false);
+			return;
+		}
+		self.panel.setVisible(true);
+		self.headlineLabel.setText(err.headline);
+		self.causeLabel.setText(err.cause);
+		self.causeLabel.setToolTip(err.fullText);
+		string copyText = copiedFeedback ? "Copied" : "Copy";
+		self.copyLabel.setText(copyText);
+		self.copyButton.setTitle(copyText);
+		self.styleCopy();
+		self.styleDismiss();
+	}
+
+	public @ui double computeHeight(double windowWidth) {
+		double w = windowWidth < 320.0 ? 320.0 : windowWidth;
+		double contentW = w - 32.0;
+		double errUsableW = contentW - 2.0 - 30.0;
+		if (errUsableW < 120.0) { errUsableW = 120.0; }
+		self.causeLabel.arrange(15.0, 36.0, errUsableW, 60.0);
+		double measured = Math.ceil(self.causeLabel.fittingHeight());
+		int charsPerLine = (int)Math.floor(errUsableW / 6.1);
+		if (charsPerLine < 24) { charsPerLine = 24; }
+		int textLen = self.causeLabel.text().length;
+		int estLines = textLen > 0 ? ((textLen + charsPerLine - 1) / charsPerLine) : 1;
+		double estHeight = (double)estLines * 14.5;
+		double needed = measured > estHeight ? measured : estHeight;
+		double causeH = Math.ceil(needed) + 14.0;
+		if (causeH < 42.0) { causeH = 42.0; }
+		if (causeH > 96.0) { causeH = 96.0; }
+		return 42.0 + causeH;
+	}
+
+	public @ui void layout(double x, double y, double w, double h) {
+		self.panel.arrange(x, y, w, h);
+		double innerW = w - 2.0;
+		double innerH = h - 2.0;
+		double padX = 15.0;
+		double padY = 8.0;
+		double usableW = innerW - padX * 2.0;
+		double btnH = 24.0;
+		double dismissW = 24.0;
+		double copyW = Math.ceil(self.copyLabel.fittingWidth()) + 20.0;
+		if (copyW < 52.0) { copyW = 52.0; }
+		if (copyW > 72.0) { copyW = 72.0; }
+		double dismissX = padX + usableW - dismissW;
+		double copyX = dismissX - 6.0 - copyW;
+		double headlineW = copyX - padX - 8.0;
+		if (headlineW < 60.0) { headlineW = 60.0; }
+		self.headlineLabel.arrange(padX, padY + Math.floor((btnH - 18.0) * 0.5), headlineW, 18.0);
+		self.copySurface.arrange(copyX, padY, copyW, btnH);
+		self.copyLabel.arrange(4.0, Math.floor((btnH - 2.0 - 18.0) * 0.5), copyW - 10.0, 18.0);
+		self.copyButton.arrange(copyX, padY, copyW, btnH);
+		self.dismissSurface.arrange(dismissX, padY, dismissW, btnH);
+		self.dismissIcon.arrange(5.0, 5.0, 12.0, 12.0);
+		self.dismissButton.arrange(dismissX, padY, dismissW, btnH);
+		double causeY = padY + btnH + 4.0;
+		double causeH = innerH - causeY - 4.0;
+		if (causeH < 40.0) { causeH = 40.0; }
+		self.causeLabel.arrange(padX, causeY, usableW, causeH);
+	}
+}

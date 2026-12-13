@@ -8,6 +8,8 @@ import Library.System.FileSystem.IO;
 import Library.System.Platform;
 import Library.System.Process;
 
+import ./Profile.btrc;
+
 enum TunnelState { TUNNEL_DOWN, TUNNEL_STARTING, TUNNEL_UP };
 
 enum TunnelBackendKind {
@@ -16,9 +18,95 @@ enum TunnelBackendKind {
 	TUNNEL_BACKEND_SCUTIL
 };
 
+// Read-only live WireGuard link counters (zero private or preshared key exposure).
+class TunnelMetrics {
+	public bool available;
+	public long long rxBytes;
+	public long long txBytes;
+	public long long latestHandshakeEpoch;
+	public string peerEndpoint;
+
+	public TunnelMetrics(bool available = false, long long rxBytes = 0LL, long long txBytes = 0LL, long long latestHandshakeEpoch = 0LL, string peerEndpoint = "") {
+		self.available = available;
+		self.rxBytes = rxBytes < 0LL ? 0LL : rxBytes;
+		self.txBytes = txBytes < 0LL ? 0LL : txBytes;
+		self.latestHandshakeEpoch = latestHandshakeEpoch < 0LL ? 0LL : latestHandshakeEpoch;
+		self.peerEndpoint = peerEndpoint;
+	}
+
+	class TunnelMetrics unavailable() { return TunnelMetrics(false, 0LL, 0LL, 0LL, ""); }
+
+	class long long parseUnsignedLong(string raw) {
+		string s = raw.trim();
+		if (s.isEmpty()) { return -1LL; }
+		long long val = 0LL;
+		for (int i = 0; i < s.length; i++) {
+			char c = s[i];
+			if (c < '0' || c > '9') { return -1LL; }
+			val = val * 10LL + (long long)((int)c - (int)'0');
+		}
+		return val;
+	}
+
+	// Parses `wg show <iface> dump` tab-separated output without touching interface line column 0 (private key).
+	// Peer lines: public-key\tpreshared-key\tendpoint\tallowed-ips\tlatest-handshake\ttransfer-rx\ttransfer-tx\tkeepalive
+	class TunnelMetrics parseWgDump(string output) {
+		if (output.trim().isEmpty()) { return TunnelMetrics.unavailable(); }
+		Vector<string> lines = Strings.split(output, "\n");
+		bool sawPeer = false;
+		long long totalRx = 0LL;
+		long long totalTx = 0LL;
+		long long latestHs = 0LL;
+		string ep = "";
+		for (int idx = 1; idx < lines.length; idx++) {
+			string line = lines.get(idx).trim();
+			if (line.isEmpty()) { continue; }
+			Vector<string> cols = Strings.split(line, "\t");
+			if (cols.length < 7) { continue; }
+			long long hs = TunnelMetrics.parseUnsignedLong(cols.get(4));
+			long long rx = TunnelMetrics.parseUnsignedLong(cols.get(5));
+			long long tx = TunnelMetrics.parseUnsignedLong(cols.get(6));
+			if (hs < 0LL || rx < 0LL || tx < 0LL) { continue; }
+			sawPeer = true;
+			totalRx += rx;
+			totalTx += tx;
+			if (hs > latestHs) { latestHs = hs; }
+			string rawEp = cols.get(2).trim();
+			if (ep.isEmpty() && !rawEp.isEmpty() && rawEp != "(none)") { ep = rawEp; }
+		}
+		if (!sawPeer) { return TunnelMetrics.unavailable(); }
+		return TunnelMetrics(true, totalRx, totalTx, latestHs, ep);
+	}
+
+	// Parses macOS `netstat -ibn -I <iface>` table row (`Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll`).
+	class TunnelMetrics parseMacOSNetstat(string output, string iface) {
+		if (output.trim().isEmpty() || iface.isEmpty()) { return TunnelMetrics.unavailable(); }
+		Vector<string> lines = Strings.split(output, "\n");
+		for (int i = 1; i < lines.length; i++) {
+			string line = lines.get(i).trim();
+			if (line.isEmpty()) { continue; }
+			Vector<string> rawTokens = Strings.split(line, " ");
+			Vector<string> cols = [];
+			for tok in rawTokens {
+				string t = tok.trim();
+				if (!t.isEmpty()) { cols.push(t); }
+			}
+			if (cols.length >= 10 && cols.get(0) == iface) {
+				long long ibytes = TunnelMetrics.parseUnsignedLong(cols.get(cols.length - 5));
+				long long obytes = TunnelMetrics.parseUnsignedLong(cols.get(cols.length - 2));
+				if (ibytes >= 0LL && obytes >= 0LL) {
+					return TunnelMetrics(true, ibytes, obytes, 0LL, "");
+				}
+			}
+		}
+		return TunnelMetrics.unavailable();
+	}
+}
+
 interface ITunnel {
 	@blocking(io) TunnelState state();
 	@blocking(io) string interfaceName();
+	@blocking(io) TunnelMetrics metrics();
 	@blocking(io) void connect(string file);
 	@blocking(io) void disconnect();
 }
@@ -171,6 +259,22 @@ class TunnelSecretFile {
 		FileSystem.removeFile(path);
 	}
 
+	// Validates pasted WireGuard .conf text and writes it as 0600 inside a verified 0700 managed profiles dir.
+	class string stageImportedProfile(string profilesDir, string nameHint, string confText) {
+		string validationErr = WireGuardProfile.validateImportText(confText);
+		if (!validationErr.isEmpty()) { throw validationErr; }
+		WireGuardProfile preview = WireGuardProfile.fromText("import.conf", confText, true);
+		string stem = WireGuardProfile.sanitizeProfileStem(nameHint, preview.endpoint);
+		TunnelSecretFile.preparePrivateRuntimeDir(profilesDir);
+		string filename = f"{stem}.conf";
+		int suffix = 2;
+		while (FileSystem.exists(PathTools.join(profilesDir, filename)) && suffix <= 99) {
+			filename = f"{stem}-{suffix}.conf";
+			suffix++;
+		}
+		return TunnelSecretFile.writePrivateConfig(profilesDir, filename, confText.endsWith("\n") ? confText : f"{confText}\n");
+	}
+
 	// Produces a secret-free teardown config for `wg-quick down` by stripping PrivateKey and PresharedKey lines.
 	class string stripSecretsForTeardown(string configText) {
 		var sb = StringBuilder();
@@ -296,6 +400,36 @@ class Tunnel implements ITunnel {
 			return active.isEmpty() ? "utun" : active;
 		}
 		return self.profile;
+	}
+
+	public @blocking(io) TunnelMetrics metrics() {
+		string iface = self.interfaceName();
+		if (iface.isEmpty() || iface == "utun") { return TunnelMetrics.unavailable(); }
+		string wg = Platform.isMacOS() ? self.resolveMacOSTool("wg") : (Process.findExecutable("wg") ?? "");
+		if (!wg.isEmpty()) {
+			ExecResult dump = Platform.isMacOS() ? ChildProcess.run(wg, ["show", iface, "dump"], environment=self.macosToolEnv(), timeoutMilliseconds=3000) : ChildProcess.run(wg, ["show", iface, "dump"], timeoutMilliseconds=3000);
+			if (dump.ok()) {
+				TunnelMetrics parsed = TunnelMetrics.parseWgDump(dump.stdout());
+				if (parsed.available) { return parsed; }
+			}
+		}
+		if (Platform.isLinux()) {
+			string rxPath = f"/sys/class/net/{iface}/statistics/rx_bytes";
+			string txPath = f"/sys/class/net/{iface}/statistics/tx_bytes";
+			if (FileSystem.isFile(rxPath) && FileSystem.isFile(txPath)) {
+				try {
+					long long rx = TunnelMetrics.parseUnsignedLong(Path.readAll(rxPath));
+					long long tx = TunnelMetrics.parseUnsignedLong(Path.readAll(txPath));
+					if (rx >= 0LL && tx >= 0LL) { return TunnelMetrics(true, rx, tx, 0LL, ""); }
+				} catch (string ignored) {}
+			}
+		} else if (Platform.isMacOS() && FileSystem.isFile("/usr/sbin/netstat")) {
+			ExecResult ns = ChildProcess.run("/usr/sbin/netstat", ["-ibn", "-I", iface], timeoutMilliseconds=3000);
+			if (ns.ok()) {
+				return TunnelMetrics.parseMacOSNetstat(ns.stdout(), iface);
+			}
+		}
+		return TunnelMetrics.unavailable();
 	}
 
 	public @blocking(io) TunnelState state() {

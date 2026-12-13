@@ -23,27 +23,47 @@ class WireGuardProfile {
 	public string name;
 	public string endpoint;
 	public string address;
+	public string dns;
 	public string routing;
 	public string routingToolTip;
 	public bool exists;
 	public bool hasEndpoint;
 	public bool hasAddress;
+	public bool hasDns;
 
-	public WireGuardProfile(string path, string name, string endpoint, string address, string routing, bool exists, bool hasEndpoint, bool hasAddress = false, string routingToolTip = "") {
+	public WireGuardProfile(string path, string name, string endpoint, string address, string routing, bool exists, bool hasEndpoint, bool hasAddress = false, string routingToolTip = "", string dns = "Not specified", bool hasDns = false) {
 		self.path = path;
 		self.name = name;
 		self.endpoint = endpoint;
 		self.address = address;
+		self.dns = dns;
 		self.routing = routing;
 		self.routingToolTip = routingToolTip;
 		self.exists = exists;
 		self.hasEndpoint = hasEndpoint;
 		self.hasAddress = hasAddress;
+		self.hasDns = hasDns;
 	}
 
 	public bool configured() { return !self.path.isEmpty(); }
 
-	class WireGuardProfile empty() { return WireGuardProfile("", "", "Not specified", "Not specified", "Not specified", false, false, false, ""); }
+	public bool isFullTunnel() { return self.routing == "All traffic"; }
+
+	/// Parsed list of configured DNS resolver IP addresses (empty when unspecified).
+	public Vector<string> dnsServers() {
+		Vector<string> servers = [];
+		if (!self.hasDns || self.dns.isEmpty() || self.dns == "Not specified" || self.dns == "Unavailable") {
+			return servers;
+		}
+		Vector<string> parts = Strings.split(self.dns, ",");
+		for part in parts {
+			string cleaned = part.trim();
+			if (!cleaned.isEmpty() && !servers.contains(cleaned)) { servers.push(cleaned); }
+		}
+		return servers;
+	}
+
+	class WireGuardProfile empty() { return WireGuardProfile("", "", "Not specified", "Not specified", "Not specified", false, false, false, "", "Not specified", false); }
 
 	// Clean profile display name derived from the filename stem (strips directory and .conf).
 	class string displayNameForPath(string path) {
@@ -108,6 +128,7 @@ class WireGuardProfile {
 		string name = WireGuardProfile.displayNameForPath(path);
 		string endpoint = "";
 		string address = "";
+		Vector<string> dnsEntries = [];
 		Vector<string> allowedGroups = [];
 		string section = "";
 		Vector<string> lines = Strings.split(content, "\n");
@@ -132,6 +153,12 @@ class WireGuardProfile {
 						if (!trimmed.isEmpty()) { cleaned.push(trimmed); }
 					}
 					address = Strings.join(cleaned, ", ");
+				} else if (key == "dns") {
+					Vector<string> servers = Strings.split(value, ",");
+					for item in servers {
+						string trimmed = item.trim();
+						if (!trimmed.isEmpty() && !dnsEntries.contains(trimmed)) { dnsEntries.push(trimmed); }
+					}
 				}
 			} else if (section == "peer") {
 				if (key == "endpoint" && endpoint.isEmpty()) { endpoint = value; }
@@ -140,26 +167,122 @@ class WireGuardProfile {
 		}
 		bool hasEndpoint = !endpoint.isEmpty();
 		bool hasAddress = !address.isEmpty();
+		bool hasDns = !dnsEntries.isEmpty();
 		string resolvedEndpoint = hasEndpoint ? endpoint : "Not specified";
 		string resolvedAddress = hasAddress ? address : "Not specified";
+		string resolvedDns = hasDns ? Strings.join(dnsEntries, ", ") : "Not specified";
 		string joinedAllowed = Strings.join(allowedGroups, ", ");
 		string resolvedRouting = WireGuardProfile.summarizeRouting(joinedAllowed);
 		string resolvedRoutingTip = WireGuardProfile.routingToolTipFor(joinedAllowed);
-		return WireGuardProfile(path, name, resolvedEndpoint, resolvedAddress, resolvedRouting, exists, hasEndpoint, hasAddress, resolvedRoutingTip);
+		return WireGuardProfile(path, name, resolvedEndpoint, resolvedAddress, resolvedRouting, exists, hasEndpoint, hasAddress, resolvedRoutingTip, resolvedDns, hasDns);
 	}
 
 	class WireGuardProfile fromFile(string path) {
 		if (path.isEmpty()) { return WireGuardProfile.empty(); }
 		string name = WireGuardProfile.displayNameForPath(path);
 		if (!FileSystem.isFile(path)) {
-			return WireGuardProfile(path, name, "File not found", "Unavailable", "Unavailable", false, false, false, "");
+			return WireGuardProfile(path, name, "File not found", "Unavailable", "Unavailable", false, false, false, "", "Unavailable", false);
 		}
 		try {
 			string content = Path.readAll(path);
 			return WireGuardProfile.fromText(path, content, true);
 		} catch (string ignored) {
-			return WireGuardProfile(path, name, "Unreadable file", "Unavailable", "Unavailable", false, false, false, "");
+			return WireGuardProfile(path, name, "Unreadable file", "Unavailable", "Unavailable", false, false, false, "", "Unavailable", false);
 		}
+	}
+
+	// Validates WireGuard .conf syntax for clipboard import without retaining or exposing key values.
+	class string validateImportText(string content) {
+		if (content.trim().isEmpty()) { return "Clipboard is empty — copy a WireGuard .conf file first."; }
+		bool sawInterface = false;
+		bool sawPeer = false;
+		bool sawPrivateKey = false;
+		bool sawPublicKey = false;
+		bool sawEndpoint = false;
+		string section = "";
+		Vector<string> lines = Strings.split(content, "\n");
+		for rawLine in lines {
+			string line = WireGuardProfile.stripComment(rawLine);
+			if (line.isEmpty()) { continue; }
+			if (line.startsWith("[") && line.endsWith("]") && line.length >= 2) {
+				section = line.substring(1, line.length - 2).trim().toLower();
+				if (section == "interface") { sawInterface = true; }
+				else if (section == "peer") { sawPeer = true; }
+				continue;
+			}
+			int eq = line.indexOf("=");
+			if (eq <= 0) { continue; }
+			string key = line.substring(0, eq).trim().toLower();
+			string val = line.substring(eq + 1, line.length - eq - 1).trim();
+			if (val.isEmpty()) { continue; }
+			if (section == "interface" && key == "privatekey") { sawPrivateKey = true; }
+			if (section == "peer" && key == "publickey") { sawPublicKey = true; }
+			if (section == "peer" && key == "endpoint") { sawEndpoint = true; }
+		}
+		if (!sawInterface || !sawPeer) {
+			return "Invalid WireGuard configuration: expected [Interface] and [Peer] sections.";
+		}
+		if (!sawPrivateKey) {
+			return "Invalid WireGuard configuration: missing [Interface] PrivateKey.";
+		}
+		if (!sawPublicKey && !sawEndpoint) {
+			return "Invalid WireGuard configuration: [Peer] must define PublicKey or Endpoint.";
+		}
+		return "";
+	}
+
+	// Sanitizes a user or endpoint-derived name into a safe `.conf` filename stem.
+	class string sanitizeProfileStem(string rawName, string fallbackEndpoint = "") {
+		string source = rawName.trim();
+		if (source.toLower().endsWith(".conf") && source.length > 5) {
+			source = source.substring(0, source.length - 5);
+		}
+		if (source.isEmpty() && !fallbackEndpoint.isEmpty() && fallbackEndpoint != "Not specified") {
+			int colon = fallbackEndpoint.lastIndexOf(":");
+			source = colon > 0 ? fallbackEndpoint.substring(0, colon) : fallbackEndpoint;
+			source = f"wg-{source}";
+		}
+		string cleaned = "";
+		for (int i = 0; i < source.length && cleaned.length < 48; i++) {
+			char c = source[i];
+			bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+			if (ok) { cleaned = cleaned + source.substring(i, 1); }
+			else if (c == ' ' || c == ':') { cleaned = cleaned + "-"; }
+		}
+		while (cleaned.startsWith(".") || cleaned.startsWith("-")) {
+			cleaned = cleaned.length > 1 ? cleaned.substring(1, cleaned.length - 1) : "";
+		}
+		while (cleaned.endsWith(".") || cleaned.endsWith("-")) {
+			cleaned = cleaned.length > 1 ? cleaned.substring(0, cleaned.length - 1) : "";
+		}
+		return cleaned.isEmpty() ? "imported-wg" : cleaned;
+	}
+
+	// Formats byte counts cleanly for live WireGuard transfer telemetry (0 B, 1.4 KB, 12.8 MB, 2.3 GB).
+	class string formatTransferBytes(long long bytes) {
+		long long safe = bytes < 0LL ? 0LL : bytes;
+		if (safe < 1024LL) { return f"{safe} B"; }
+		if (safe < 1048576LL) {
+			long long tenths = (safe * 10LL + 512LL) / 1024LL;
+			return f"{tenths / 10LL}.{tenths % 10LL} KB";
+		}
+		if (safe < 1073741824LL) {
+			long long tenths = (safe * 10LL + 524288LL) / 1048576LL;
+			return f"{tenths / 10LL}.{tenths % 10LL} MB";
+		}
+		long long tenths = (safe * 10LL + 536870912LL) / 1073741824LL;
+		return f"{tenths / 10LL}.{tenths % 10LL} GB";
+	}
+
+	// Formats live WireGuard handshake age cleanly (Never, Just now, 14s ago, 2m ago, Stale 4m).
+	class string formatHandshakeAge(long long ageSeconds, bool hasHandshake) {
+		if (!hasHandshake || ageSeconds < 0LL) { return "No handshake"; }
+		if (ageSeconds < 5LL) { return "Just now"; }
+		if (ageSeconds < 60LL) { return f"{ageSeconds}s ago"; }
+		long long mins = ageSeconds / 60LL;
+		if (ageSeconds <= 180LL) { return f"{mins}m {ageSeconds % 60LL}s ago"; }
+		if (mins < 60LL) { return f"Stale ({mins}m)"; }
+		return f"Stale ({mins / 60LL}h)";
 	}
 
 	private class string twoDigits(long long value) { return value < 10LL ? f"0{value}" : f"{value}"; }

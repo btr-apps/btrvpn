@@ -28,12 +28,14 @@ import Library.UI.Native.Tray;
 import Library.UI.Native.UIMonkey;
 
 import btrvpn.Commands;
+import btrvpn.Diagnostics;
 import btrvpn.GoalsBridge;
 import btrvpn.Icon;
 import btrvpn.KillSwitch;
 import btrvpn.Profile;
 import btrvpn.Settings;
 import btrvpn.Tunnel;
+import btrvpn.VpnState;
 import btrvpn.Window;
 
 // Minimal host attachment allowing deterministic synchronous draining of GUI.post
@@ -75,6 +77,11 @@ class QaControlledTunnel implements ITunnel {
 
 	public string interfaceName() { return Platform.isMacOS() ? "utun3" : "vpn"; }
 
+	public TunnelMetrics metrics() {
+		if (self._state.load(MemoryOrder.ACQUIRE) != 2) { return TunnelMetrics.unavailable(); }
+		return TunnelMetrics(true, 1524288LL, 412672LL, DateTime.nowUtc().toUnix() - 9LL, "198.51.100.10:51820");
+	}
+
 	public TunnelState state() {
 		int raw = self._state.load(MemoryOrder.ACQUIRE);
 		if (raw == 2) { return TUNNEL_UP; }
@@ -111,6 +118,7 @@ class QaControlledKillSwitch implements IKillSwitch {
 	private Atomic<bool> _helperAvailable;
 	private Atomic<bool> _armed;
 	private Atomic<bool> _failVerify;
+	private Atomic<bool> _lastAllowLan;
 	private Atomic<int> _enableCount;
 	private Atomic<int> _disableCount;
 
@@ -118,9 +126,12 @@ class QaControlledKillSwitch implements IKillSwitch {
 		self._helperAvailable.init(helperAvailable);
 		self._armed.init(false);
 		self._failVerify.init(false);
+		self._lastAllowLan.init(false);
 		self._enableCount.init(0);
 		self._disableCount.init(0);
 	}
+
+	public bool lastAllowLan() { return self._lastAllowLan.load(MemoryOrder.ACQUIRE); }
 
 	public void setHelperAvailable(bool available) {
 		self._helperAvailable.store(available, MemoryOrder.RELEASE);
@@ -161,6 +172,7 @@ class QaControlledKillSwitch implements IKillSwitch {
 			self._armed.store(false, MemoryOrder.RELEASE);
 			throw f"Kill Switch verification failed for {backend} ruleset.";
 		}
+		self._lastAllowLan.store(spec.allowLan, MemoryOrder.RELEASE);
 		self._armed.store(true, MemoryOrder.RELEASE);
 		return self.status();
 	}
@@ -169,6 +181,28 @@ class QaControlledKillSwitch implements IKillSwitch {
 		self._disableCount.fetchAdd(1, MemoryOrder.ACQ_REL);
 		self._armed.store(false, MemoryOrder.RELEASE);
 		return self.status();
+	}
+}
+
+class QaControlledLeakChecker implements ILeakChecker {
+	private Atomic<bool> _simulateDnsLeak;
+	private Atomic<int> _runCount;
+
+	public QaControlledLeakChecker() {
+		self._simulateDnsLeak.init(false);
+		self._runCount.init(0);
+	}
+
+	public void setSimulateDnsLeak(bool leak) { self._simulateDnsLeak.store(leak, MemoryOrder.RELEASE); }
+
+	public int runCount() { return self._runCount.load(MemoryOrder.ACQUIRE); }
+
+	public LeakCheckResult run(WireGuardProfile profile, TunnelState tunnelState, string ifaceName) {
+		self._runCount.fetchAdd(1, MemoryOrder.ACQ_REL);
+		string egress = tunnelState == TUNNEL_UP ? ifaceName : "en0";
+		string exitIp = tunnelState == TUNNEL_UP ? "198.51.100.10" : "203.0.113.55";
+		Vector<string> sysDns = self._simulateDnsLeak.load(MemoryOrder.ACQUIRE) ? ["192.168.1.1"] : (profile.hasDns ? profile.dnsServers() : ["1.1.1.1"]);
+		return SystemLeakChecker.evaluate(profile, tunnelState, ifaceName, egress, exitIp, sysDns, DateTime.nowUtc().toUnix());
 	}
 }
 
@@ -186,7 +220,7 @@ class VpnQaDriver {
 		self.tunnel = tunnel;
 		self.killSwitch = killSwitch;
 		self.attachment = attachment;
-		self.gesture = UIGestureDriver(400.0, 316.0, 20261208ULL);
+		self.gesture = UIGestureDriver(420.0, 396.0, 20261208ULL);
 		self.serverPaths = serverPaths;
 	}
 
@@ -370,7 +404,7 @@ void verifySecurityAndUxContracts(Settings settings, QaControlledTunnel tunnel, 
 		Expect.isFalse(subtitle == "Protected · 00:00:00", "reopened window never resets uptime to 00:00:00");
 
 		// 4. Escape while Connected (no popovers/errors open) MUST NOT quit or drop VPN!
-		var gesture = UIGestureDriver(400.0, 316.0, 20261208ULL);
+		var gesture = UIGestureDriver(420.0, 396.0, 20261208ULL);
 		gesture.pressEscape(uptimeWin);
 		Expect.isTrue(uptimeWin.nativeWindow().isOpen(), "Escape while Connected never quits/closes window");
 		Expect.isTrue(uptimeWin.phase() == VPN_UI_CONNECTED, "Escape while Connected never drops active VPN tunnel");
@@ -515,7 +549,7 @@ void verifyGoalsTelemetryAndRunner(VpnWindow win, Settings settings, TestDir dir
 		}
 	}
 
-	// 2. Verify MCPServer exposes all 12 goals.*/telemetry.* tools + 24 app tools + 5 built-ins and parity matches UI
+	// 2. Verify MCPServer exposes all 12 goals.*/telemetry.* tools + 32 app tools + 5 built-ins (49 total) and parity matches UI
 	var mcp = win.mcpServer();
 	string initReply = mcp.handleText("{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"initialize\", \"params\": {\"protocolVersion\": \"2025-11-25\"}}");
 	Expect.contains(initReply, "\"name\":\"btrvpn\"", "MCP initialize reports btrvpn server");
@@ -525,12 +559,15 @@ void verifyGoalsTelemetryAndRunner(VpnWindow win, Settings settings, TestDir dir
 		"goals.play", "goals.run", "goals.stop",
 		"telemetry.status", "telemetry.toggle", "telemetry.sessions",
 		"telemetry.inspect", "telemetry.export",
-		"vpn.status", "profile.select", "profile.choose-file", "profile.clear-recent",
+		"vpn.status", "profile.select", "profile.choose-file", "profile.import-clipboard",
+		"profile.import-files", "profile.remove", "profile.clear-recent",
 		"tunnel.connect", "tunnel.disconnect", "tunnel.toggle", "tunnel.reconnect", "tunnel.refresh",
-		"killswitch.set", "killswitch.toggle",
+		"killswitch.set", "killswitch.toggle", "killswitch.set-allow-lan",
+		"preferences.set-auto-connect", "preferences.set-lockdown",
 		"picker.open", "picker.close", "picker.select-recent",
 		"settings.open", "settings.close",
-		"diagnostics.copy-endpoint", "diagnostics.copy-tunnel-ip", "diagnostics.copy-config-path", "diagnostics.reveal-config",
+		"diagnostics.copy-endpoint", "diagnostics.copy-tunnel-ip", "diagnostics.copy-dns",
+		"diagnostics.copy-config-path", "diagnostics.reveal-config", "diagnostics.leak-check",
 		"error.copy", "error.dismiss",
 		"debug.open-goals", "debug.close-goals",
 		"history.undo", "history.redo"
@@ -666,9 +703,9 @@ int main() {
 	string pUsWest = dir.join("profiles/us-west.conf");
 	string pEuFrank = dir.join("profiles/eu-frankfurt.conf");
 	string pJpTokyo = dir.join("profiles/jp-tokyo.conf");
-	dir.writeFile("profiles/us-west.conf", f"[Interface]\nPrivateKey = {canarySecret}\nAddress = 10.100.0.2/24\n\n[Peer]\nPublicKey = pub-us-west\nEndpoint = 198.51.100.10:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n");
-	dir.writeFile("profiles/eu-frankfurt.conf", f"[Interface]\nPrivateKey = {canarySecret}\nAddress = 10.100.1.5/24\n\n[Peer]\nPublicKey = pub-eu-frank\nEndpoint = 198.51.100.20:51820\nAllowedIPs = 10.50.0.0/24, 192.168.10.0/24\n");
-	dir.writeFile("profiles/jp-tokyo.conf", f"[Interface]\nPrivateKey = {canarySecret}\nAddress = 10.100.2.8/24\n\n[Peer]\nPublicKey = pub-jp-tokyo\nEndpoint = 198.51.100.30:51820\nAllowedIPs = 0.0.0.0/0\n");
+	dir.writeFile("profiles/us-west.conf", f"[Interface]\nPrivateKey = {canarySecret}\nAddress = 10.100.0.2/24\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = pub-us-west\nEndpoint = 198.51.100.10:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n");
+	dir.writeFile("profiles/eu-frankfurt.conf", f"[Interface]\nPrivateKey = {canarySecret}\nAddress = 10.100.1.5/24\nDNS = 9.9.9.9\n\n[Peer]\nPublicKey = pub-eu-frank\nEndpoint = 198.51.100.20:51820\nAllowedIPs = 10.50.0.0/24, 192.168.10.0/24\n");
+	dir.writeFile("profiles/jp-tokyo.conf", f"[Interface]\nPrivateKey = {canarySecret}\nAddress = 10.100.2.8/24\nDNS = 1.1.1.1, 1.0.0.1\n\n[Peer]\nPublicKey = pub-jp-tokyo\nEndpoint = 198.51.100.30:51820\nAllowedIPs = 0.0.0.0/0\n");
 	Vector<string> servers = [pUsWest, pEuFrank, pJpTokyo];
 
 	var settings = Settings(dir.join("config"));
@@ -692,7 +729,8 @@ int main() {
 		verifySecurityAndUxContracts(settings, tunnel, attachment);
 
 		var killSwitch = QaControlledKillSwitch(true);
-		var win = VpnWindow(settings, tunnel, winScope, killSwitch, null, "", "", dir.join("user-telemetry.sqlite"));
+		var leakChecker = QaControlledLeakChecker();
+		var win = VpnWindow(settings, tunnel, winScope, killSwitch, null, "", "", dir.join("user-telemetry.sqlite"), leakChecker);
 		openedWin = win;
 		win.open();
 
@@ -700,6 +738,38 @@ int main() {
 
 		// Phase A: Visual & pixel verification of dark window + native amber IProgressIndicator + popovers + error expansion.
 		verifyVisualAmberSpinnerAndStates(driver);
+
+		// Phase A2: Live #2 product features (Allow LAN firewall pass-through, live RX/TX telemetry, leak check, 0700/0600 clipboard import, profile remove, auto-connect/lockdown)
+		win.setAllowLan(true);
+		driver.drainPendingWork();
+		Expect.isTrue(win.allowLanEnabled(), "Allow LAN persisted and reflected in UI");
+		win.setKillSwitch(true);
+		driver.drainPendingWork();
+		Expect.isTrue(killSwitch.lastAllowLan(), "Kill Switch enable passes allowLan=true to firewall provider");
+		win.setKillSwitch(false);
+		win.setAllowLan(false);
+		driver.drainPendingWork();
+
+		win.connect();
+		driver.drainPendingWork();
+		Expect.isTrue(win.tunnelMetrics().available && win.tunnelMetrics().rxBytes > 0LL && win.tunnelMetrics().txBytes > 0LL, "live RX/TX tunnel metrics populated when Connected");
+		Expect.contains(win.statusSubtitleText(), "↓ ", "Hero subtitle displays live RX/TX telemetry");
+		win.runLeakCheck();
+		driver.drainPendingWork();
+		Expect.isTrue(leakChecker.runCount() >= 1 && win.leakCheckResult().completed && win.leakCheckResult().ok, "on-demand leak check executes off @ui and reports no leak");
+		win.disconnect();
+		driver.drainPendingWork();
+
+		win.importClipboard(f"[Interface]\nPrivateKey = {canarySecret}\nAddress = 10.100.8.4/24\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = pub-clip\nEndpoint = 198.51.100.44:51820\nAllowedIPs = 0.0.0.0/0\n", "qa-clip");
+		driver.drainPendingWork();
+		Expect.strEq(win.activeProfileName(), "qa-clip", "clipboard import staged and selected profile");
+		Expect.intEq(FileSystem.stat(win.activeProfilePath()).permissions(), 0o600, "clipboard-staged profile is 0600");
+		Expect.intEq(FileSystem.stat(settings.profilesDir()).permissions(), 0o700, "managed profilesDir is 0700");
+		win.removeProfile(win.activeProfilePath());
+		driver.drainPendingWork();
+		Expect.isTrue(win.activeProfileName() != "qa-clip", "individual profile removal falls back cleanly");
+		win.selectProfile(pUsWest);
+		driver.drainPendingWork();
 
 		// Phase B: Declarative QASuite covering all 9 VPN states, 100% edges, invariants,
 		// 5x CommuterConnectAndSwitch journey, 200-step seeded monkey, 60-step live resize, and 1.5s idle CPU.
@@ -717,7 +787,7 @@ int main() {
 		double rssBudgetMb = sanitizerMode ? 256.0 : 24.0;
 		var wdProbe = UIWatchdogProbe(stallBudgetMs, true);
 		wdProbeOpt = wdProbe;
-		var resizeSweep = UIWindowResizeSweep(win.nativeWindow(), 60, 360.0, 560.0, 296.0, 440.0);
+		var resizeSweep = UIWindowResizeSweep(win.nativeWindow(), 60, 360.0, 560.0, 364.0, 480.0);
 
 		var budget = QABudget().maxStallMs(qaActionStallBudgetMs).maxP95Ms(qaActionP95BudgetMs).maxViewSwitchMs(p95BudgetMs).minSustainedFps(minFpsBudget).maxFrameP95Ms(frameP95BudgetMs).maxIdleCpuPct(5.0).maxRssGrowthMb(rssBudgetMb).maxExceptions(0).maxWatchdogTrips(0).requireFullEdgeCoverage(true);
 

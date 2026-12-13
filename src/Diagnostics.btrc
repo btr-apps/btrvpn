@@ -1,0 +1,197 @@
+//! On-demand routing & DNS leak diagnostics for BTRVPN (runs strictly off `@ui`).
+//!
+//! Inspects live OS route tables (`ip route get` / `route -n get`) and active OS
+//! DNS resolvers (`/etc/resolv.conf` / `scutil --dns`) without contacting external
+//! third-party tracking endpoints.
+
+import Library.Core.Collections.Vector;
+import Library.Core.Text.Strings;
+import Library.Core.Time.DateTime;
+import Library.System.FileSystem;
+import Library.System.FileSystem.IO;
+import Library.System.Platform;
+import Library.System.Process;
+
+import ./Profile.btrc;
+import ./Tunnel.btrc;
+
+/// Result of an on-demand OS egress route and DNS leak diagnostic check.
+class LeakCheckResult {
+	public bool completed;
+	public bool ok;
+	public string egressInterface;
+	public string exitIp;
+	public Vector<string> systemDns;
+	public Vector<string> configuredDns;
+	public bool dnsLeakDetected;
+	public bool routeLeakDetected;
+	public long long checkedAtEpoch;
+	public string summary;
+
+	public LeakCheckResult(bool completed = false, bool ok = false, string egressInterface = "", string exitIp = "Unavailable", Vector<string>? systemDns = null, Vector<string>? configuredDns = null, bool dnsLeakDetected = false, bool routeLeakDetected = false, long long checkedAtEpoch = 0LL, string summary = "Not checked") {
+		self.completed = completed;
+		self.ok = ok;
+		self.egressInterface = egressInterface;
+		self.exitIp = exitIp;
+		self.systemDns = [];
+		if (systemDns != null) {
+			for item in systemDns { self.systemDns.push(item); }
+		}
+		self.configuredDns = [];
+		if (configuredDns != null) {
+			for item in configuredDns { self.configuredDns.push(item); }
+		}
+		self.dnsLeakDetected = dnsLeakDetected;
+		self.routeLeakDetected = routeLeakDetected;
+		self.checkedAtEpoch = checkedAtEpoch;
+		self.summary = summary;
+	}
+
+	class LeakCheckResult idle() { return LeakCheckResult(false, false, "", "Unavailable", null, null, false, false, 0LL, "Not checked"); }
+}
+
+/// Abstract leak-check provider allowing live OS inspection in production and
+/// pure in-memory deterministic mocks in `GoalSandbox` and QA tests.
+interface ILeakChecker {
+	@blocking(io) LeakCheckResult run(WireGuardProfile profile, TunnelState tunnelState, string ifaceName);
+}
+
+/// Pure parsers and live OS routing/DNS leak checker (Linux + macOS).
+class SystemLeakChecker implements ILeakChecker {
+	public SystemLeakChecker() {}
+
+	/// Extracts unique DNS resolver IPs from `/etc/resolv.conf`.
+	class Vector<string> parseResolvConf(string text) {
+		Vector<string> out = [];
+		Vector<string> lines = Strings.split(text, "\n");
+		for raw in lines {
+			string line = raw.trim();
+			if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) { continue; }
+			if (line.startsWith("nameserver")) {
+				string rest = line.substring(10, line.length - 10).trim();
+				Vector<string> parts = Strings.split(rest, " ");
+				if (parts.length > 0) {
+					string ip = parts.get(0).trim();
+					if (!ip.isEmpty() && !out.contains(ip)) { out.push(ip); }
+				}
+			}
+		}
+		return out;
+	}
+
+	/// Extracts unique DNS resolver IPs from macOS `scutil --dns` output.
+	class Vector<string> parseScutilDns(string text) {
+		Vector<string> out = [];
+		Vector<string> lines = Strings.split(text, "\n");
+		for raw in lines {
+			string line = raw.trim();
+			if (!line.startsWith("nameserver[")) { continue; }
+			int colon = line.indexOf(":");
+			if (colon < 0 || colon + 1 >= line.length) { continue; }
+			string ip = line.substring(colon + 1, line.length - colon - 1).trim();
+			if (!ip.isEmpty() && !out.contains(ip)) { out.push(ip); }
+		}
+		return out;
+	}
+
+	/// Extracts the egress interface from Linux `ip -4 route get 1.1.1.1` output.
+	class string parseLinuxRouteInterface(string output) {
+		Vector<string> tokens = Strings.split(output.trim(), " ");
+		for (int i = 0; i + 1 < tokens.length; i++) {
+			if (tokens.get(i).trim() == "dev") { return tokens.get(i + 1).trim(); }
+		}
+		return "";
+	}
+
+	/// Extracts the egress source IP from Linux `ip -4 route get 1.1.1.1` output.
+	class string parseLinuxRouteSourceIp(string output) {
+		Vector<string> tokens = Strings.split(output.trim(), " ");
+		for (int i = 0; i + 1 < tokens.length; i++) {
+			if (tokens.get(i).trim() == "src") { return tokens.get(i + 1).trim(); }
+		}
+		return "";
+	}
+
+	/// Extracts the egress interface from macOS `route -n get 1.1.1.1` output.
+	class string parseMacOSRouteInterface(string output) {
+		Vector<string> lines = Strings.split(output, "\n");
+		for raw in lines {
+			string line = raw.trim();
+			if (line.startsWith("interface:")) {
+				return line.substring(10, line.length - 10).trim();
+			}
+		}
+		return "";
+	}
+
+	/// Pure deterministic leak verdict computed from profile, tunnel state, egress route, and OS DNS list.
+	class LeakCheckResult evaluate(WireGuardProfile profile, TunnelState tunnelState, string ifaceName, string egressIface, string exitIp, Vector<string> systemDns, long long nowEpoch) {
+		Vector<string> cfgDns = profile.dnsServers();
+		bool routeLeak = false;
+		bool dnsLeak = false;
+		if (tunnelState == TUNNEL_UP) {
+			if (profile.isFullTunnel() && !ifaceName.isEmpty() && ifaceName != "utun" && !egressIface.isEmpty() && egressIface != ifaceName) {
+				routeLeak = true;
+			}
+			if (!cfgDns.isEmpty() && !systemDns.isEmpty()) {
+				for sys in systemDns {
+					if (!cfgDns.contains(sys)) {
+						dnsLeak = true;
+						break;
+					}
+				}
+			}
+		}
+		string shownIp = !exitIp.isEmpty() ? exitIp : (profile.hasAddress ? profile.address : "Unavailable");
+		string dnsShown = !systemDns.isEmpty() ? Strings.join(systemDns, ", ") : (profile.hasDns ? profile.dns : "System");
+		bool ok = tunnelState == TUNNEL_UP && !routeLeak && !dnsLeak;
+		string summary = "";
+		if (tunnelState != TUNNEL_UP) {
+			summary = f"Tunnel disconnected · Egress {egressIface.isEmpty() ? "direct" : egressIface} · DNS {dnsShown}";
+		} else if (routeLeak && dnsLeak) {
+			summary = f"Route + DNS leak: egress via {egressIface}, DNS {dnsShown}";
+		} else if (routeLeak) {
+			summary = f"Route leak: default egress via {egressIface} (expected {ifaceName})";
+		} else if (dnsLeak) {
+			summary = f"DNS leak: OS resolver {dnsShown} differs from profile DNS {profile.dns}";
+		} else {
+			summary = f"No leak · {egressIface.isEmpty() ? ifaceName : egressIface} · DNS {dnsShown}";
+		}
+		return LeakCheckResult(true, ok, egressIface, shownIp, systemDns, cfgDns, dnsLeak, routeLeak, nowEpoch, summary);
+	}
+
+	public @blocking(io) LeakCheckResult run(WireGuardProfile profile, TunnelState tunnelState, string ifaceName) {
+		long long nowSec = DateTime.nowUtc().toUnix();
+		string egressIface = "";
+		string sourceIp = "";
+		Vector<string> sysDns = [];
+		if (Platform.isLinux()) {
+			string? ipBin = Process.findExecutable("ip");
+			if (ipBin != null) {
+				ExecResult r = ChildProcess.run(ipBin, ["-4", "route", "get", "1.1.1.1"], timeoutMilliseconds=3000);
+				if (r.ok()) {
+					egressIface = SystemLeakChecker.parseLinuxRouteInterface(r.stdout());
+					sourceIp = SystemLeakChecker.parseLinuxRouteSourceIp(r.stdout());
+				}
+			}
+			if (FileSystem.isFile("/etc/resolv.conf")) {
+				try { sysDns = SystemLeakChecker.parseResolvConf(Path.readAll("/etc/resolv.conf")); }
+				catch (string ignored) {}
+			}
+		} else if (Platform.isMacOS()) {
+			if (FileSystem.isFile("/sbin/route")) {
+				ExecResult r = ChildProcess.run("/sbin/route", ["-n", "get", "1.1.1.1"], timeoutMilliseconds=3000);
+				if (r.ok()) {
+					egressIface = SystemLeakChecker.parseMacOSRouteInterface(r.stdout());
+				}
+			}
+			if (FileSystem.isFile("/usr/sbin/scutil")) {
+				ExecResult d = ChildProcess.run("/usr/sbin/scutil", ["--dns"], timeoutMilliseconds=3000);
+				if (d.ok()) {
+					sysDns = SystemLeakChecker.parseScutilDns(d.stdout());
+				}
+			}
+		}
+		return SystemLeakChecker.evaluate(profile, tunnelState, ifaceName, egressIface, sourceIp, sysDns, nowSec);
+	}
+}

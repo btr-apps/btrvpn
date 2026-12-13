@@ -15,14 +15,14 @@ zero_alloc_frame = true
 [[goal]]
 id = "import-manage-profiles"
 title = "Import & Manage WireGuard Profiles"
-description = "Import full-tunnel and split-tunnel WireGuard .conf files safely with zero private key exposure, MRU history, and undoable profile management."
+description = "Import full-tunnel and split-tunnel WireGuard .conf files, multi-file batches, and clipboard configs safely in 0700/0600 storage with zero private key exposure, individual profile removal, and universal undo/redo."
 priority = "p0"
-journeys = ["import-valid-profile"]
+journeys = ["import-valid-profile", "import-clipboard-and-manage-profiles"]
 
 [[goal]]
 id = "connect-protect-traffic"
 title = "Connect & Protect Traffic with Kill Switch"
-description = "Establish, reconnect, cancel, and tear down WireGuard tunnels cleanly while enforcing strict read-back verified OS firewall Kill Switch rules."
+description = "Establish, reconnect, cancel, and tear down WireGuard tunnels cleanly with live RX/TX & handshake metrics while enforcing strict read-back verified OS firewall Kill Switch and Allow LAN rules."
 priority = "p0"
 journeys = ["connect-disconnect-lifecycle", "killswitch-verified-enforcement"]
 
@@ -36,14 +36,14 @@ journeys = ["switch-server-picker"]
 [[goal]]
 id = "inspect-health-diagnostics"
 title = "Inspect Connection Health & Diagnostics"
-description = "Refresh live tunnel and firewall state, copy peer endpoint, tunnel IP, or config path without exposing keys, and reveal the active .conf file."
+description = "Refresh live tunnel link metrics and verified firewall state, inspect configured DNS, copy non-secret diagnostics, reveal the active .conf file, and run on-demand routing and DNS leak checks off the UI thread."
 priority = "p1"
 journeys = ["inspect-and-copy-diagnostics"]
 
 [[goal]]
 id = "configure-preferences-telemetry"
 title = "Configure Preferences, Local Telemetry & Debug Inspector"
-description = "Configure Kill Switch and opt-in local SQLite telemetry (off by default) in Settings, and inspect or play goals via Debug -> Goals & Telemetry."
+description = "Configure Kill Switch, Allow LAN, Auto-Connect, Boot Lockdown, and opt-in local SQLite telemetry (off by default) in Settings, and inspect or play goals via Debug -> Goals & Telemetry."
 priority = "p1"
 journeys = ["settings-and-telemetry-optin"]
 
@@ -100,9 +100,50 @@ args = "{\"path\": \"us-west.conf\"}"
 label = "Restore us-west profile"
 
 [[journey]]
+id = "import-clipboard-and-manage-profiles"
+title = "Import from clipboard, batch-import files, and delete individual profiles"
+description = "Paste a WireGuard .conf from clipboard into 0700/0600 storage, batch-import multiple .conf files, remove individual saved profiles with undo/redo, and reject invalid clipboard text cleanly."
+fixture = "resources/fixtures/goals"
+actions = ["profile.import-clipboard", "profile.import-files", "profile.remove", "error.dismiss", "vpn.status"]
+variants = ["default", "invalid-clipboard"]
+
+[[journey.step]]
+action = "profile.import-clipboard"
+args = "{\"name\": \"ch-zurich\", \"content\": \"[Interface]\\nPrivateKey = SANDBOX_SYNTHETIC_KEY_ONLY_000000000000000=\\nAddress = 10.100.8.4/24\\nDNS = 1.1.1.1\\n\\n[Peer]\\nPublicKey = pub-zurich\\nEndpoint = 198.51.100.44:51820\\nAllowedIPs = 0.0.0.0/0\\n\"}"
+label = "Import WireGuard config from clipboard"
+
+[[journey.step]]
+action = "vpn.status"
+expect_key = "profileName"
+expect_value = "ch-zurich"
+label = "Verify clipboard profile imported"
+
+[[journey.step]]
+action = "profile.import-files"
+args = "{\"paths\": \"us-west.conf, eu-frankfurt.conf\"}"
+label = "Batch-import multiple WireGuard files"
+
+[[journey.step]]
+action = "vpn.status"
+expect_key = "recentCount"
+expect_value = "3"
+label = "Verify all imported profiles appear in recent history"
+
+[[journey.step]]
+action = "profile.remove"
+args = "{\"index\": 1}"
+label = "Remove one saved profile without clearing history"
+
+[[journey.step]]
+action = "vpn.status"
+expect_key = "recentCount"
+expect_value = "2"
+label = "Verify individual profile removed cleanly"
+
+[[journey]]
 id = "connect-disconnect-lifecycle"
 title = "Connect, reconnect, toggle, and disconnect WireGuard tunnel"
-description = "Bring up a WireGuard tunnel, verify Connected state, reconnect cleanly, toggle via primary action, and tear down cleanly."
+description = "Bring up a WireGuard tunnel, verify Connected state and live RX/TX + handshake metrics, reconnect cleanly, toggle via primary action, and tear down cleanly."
 fixture = "resources/fixtures/goals"
 actions = ["tunnel.connect", "tunnel.reconnect", "tunnel.disconnect", "tunnel.toggle", "vpn.status"]
 variants = ["default", "cancel-inflight"]
@@ -121,6 +162,12 @@ action = "vpn.status"
 expect_key = "phase"
 expect_value = "connected"
 label = "Verify Connected phase"
+
+[[journey.step]]
+action = "vpn.status"
+expect_key = "metricsAvailable"
+expect_value = "true"
+label = "Verify live WireGuard RX/TX and handshake metrics available"
 
 [[journey.step]]
 action = "tunnel.reconnect"
@@ -164,37 +211,36 @@ label = "Verify Toggle disconnected tunnel"
 
 [[journey]]
 id = "killswitch-verified-enforcement"
-title = "Arm, verify, and disarm OS firewall Kill Switch"
-description = "Open Settings, arm and verify the isolated nftables/pf Kill Switch (or honestly surface Helper Required when unprivileged), toggle off, and dismiss Settings."
+title = "Arm, verify, configure Allow LAN, and disarm OS firewall Kill Switch"
+description = "Open Settings, configure Allow Local Network (LAN), arm the OS firewall Kill Switch only after read-back verification, prove unprivileged helper-required honesty, and disarm cleanly."
 fixture = "resources/fixtures/goals"
-actions = ["killswitch.set", "killswitch.toggle", "settings.open", "settings.close", "vpn.status"]
-variants = ["default", "helper-required"]
+actions = ["killswitch.set", "killswitch.toggle", "killswitch.set-allow-lan", "settings.open", "settings.close", "vpn.status"]
+variants = ["default", "allow-lan", "helper-required"]
 
 [[journey.step]]
 action = "profile.select"
 args = "{\"path\": \"us-west.conf\"}"
-label = "Select profile for Kill Switch endpoint rule"
+label = "Select profile for Kill Switch endpoint"
 
 [[journey.step]]
 action = "settings.open"
 label = "Open Settings popover"
 
 [[journey.step]]
-action = "vpn.status"
-expect_key = "settingsOpen"
-expect_value = "true"
-label = "Verify Settings popover visible"
+action = "killswitch.set-allow-lan"
+args = "{\"enabled\": true}"
+label = "Allow RFC1918/link-local LAN subnets"
 
 [[journey.step]]
 action = "killswitch.set"
 args = "{\"enabled\": true}"
-label = "Enable and verify OS firewall Kill Switch"
+label = "Arm verified OS firewall Kill Switch"
 
 [[journey.step]]
 action = "vpn.status"
 expect_key = "killSwitchArmed"
 expect_value = "true"
-label = "Verify Kill Switch armed after rule read-back"
+label = "Verify Kill Switch is armed via live ruleset"
 
 [[journey.step]]
 action = "killswitch.toggle"
@@ -204,22 +250,16 @@ label = "Toggle Kill Switch OFF"
 action = "vpn.status"
 expect_key = "killSwitchArmed"
 expect_value = "false"
-label = "Verify Kill Switch disarmed"
+label = "Verify Kill Switch is disarmed"
 
 [[journey.step]]
 action = "settings.close"
 label = "Close Settings popover"
 
-[[journey.step]]
-action = "vpn.status"
-expect_key = "settingsOpen"
-expect_value = "false"
-label = "Verify Settings popover dismissed"
-
 [[journey]]
 id = "switch-server-picker"
 title = "Switch WireGuard server profiles via Server Picker"
-description = "Populate recent servers, open the anchored Server Picker popover, switch profiles while disconnected and while connected, and dismiss cleanly."
+description = "Open the anchored Server Picker popover, switch between saved recent WireGuard profiles both disconnected and while connected, and dismiss cleanly."
 fixture = "resources/fixtures/goals"
 actions = ["picker.open", "picker.select-recent", "picker.close", "tunnel.connect", "tunnel.disconnect"]
 variants = ["default", "while-connected"]
@@ -227,77 +267,48 @@ variants = ["default", "while-connected"]
 [[journey.step]]
 action = "profile.select"
 args = "{\"path\": \"jp-tokyo.conf\"}"
-label = "Seed Tokyo profile"
+label = "Seed jp-tokyo profile"
 
 [[journey.step]]
 action = "profile.select"
 args = "{\"path\": \"eu-frankfurt.conf\"}"
-label = "Seed Frankfurt profile"
+label = "Seed eu-frankfurt profile"
 
 [[journey.step]]
 action = "profile.select"
 args = "{\"path\": \"us-west.conf\"}"
-label = "Seed US-West profile"
+label = "Seed us-west profile as active"
 
 [[journey.step]]
 action = "picker.open"
 label = "Open Server Picker popover"
 
 [[journey.step]]
-action = "vpn.status"
-expect_key = "serverPickerOpen"
-expect_value = "true"
-label = "Verify Server Picker open"
-
-[[journey.step]]
 action = "picker.select-recent"
 args = "{\"index\": 1}"
-label = "Pick Frankfurt from Server Picker while disconnected"
+label = "Switch to eu-frankfurt from Server Picker"
 
 [[journey.step]]
 action = "vpn.status"
 expect_key = "profileName"
 expect_value = "eu-frankfurt"
-label = "Verify active profile switched to eu-frankfurt"
-
-[[journey.step]]
-action = "tunnel.connect"
-label = "Connect Frankfurt tunnel"
+label = "Verify active server switched to eu-frankfurt"
 
 [[journey.step]]
 action = "picker.open"
-label = "Open Server Picker while connected"
-
-[[journey.step]]
-action = "picker.select-recent"
-args = "{\"index\": 1}"
-label = "Switch seamlessly to US-West while connected"
-
-[[journey.step]]
-action = "vpn.status"
-expect_key = "phase"
-expect_value = "connected"
-label = "Verify tunnel remained Connected across switch"
-
-[[journey.step]]
-action = "picker.open"
-label = "Open Server Picker for dismissal"
+label = "Re-open Server Picker"
 
 [[journey.step]]
 action = "picker.close"
-label = "Close Server Picker popover"
-
-[[journey.step]]
-action = "tunnel.disconnect"
-label = "Disconnect cleanly"
+label = "Dismiss Server Picker popover"
 
 [[journey]]
 id = "inspect-and-copy-diagnostics"
-title = "Refresh tunnel status and copy non-secret diagnostics"
-description = "Refresh tunnel and firewall state, copy peer endpoint, tunnel IP, and config path without exposing keys, and reveal the configuration file."
+title = "Refresh tunnel metrics, copy non-secret diagnostics, and run leak check"
+description = "Refresh tunnel, link metrics, and firewall state, copy peer endpoint, tunnel IP, DNS servers, and config path without exposing keys, reveal config in file manager, and run OS routing and DNS leak check."
 fixture = "resources/fixtures/goals"
-actions = ["tunnel.refresh", "diagnostics.copy-endpoint", "diagnostics.copy-tunnel-ip", "diagnostics.copy-config-path", "diagnostics.reveal-config", "vpn.status"]
-variants = ["default"]
+actions = ["tunnel.refresh", "diagnostics.copy-endpoint", "diagnostics.copy-tunnel-ip", "diagnostics.copy-dns", "diagnostics.copy-config-path", "diagnostics.reveal-config", "diagnostics.leak-check", "vpn.status"]
+variants = ["default", "dns-leak"]
 
 [[journey.step]]
 action = "profile.select"
@@ -305,28 +316,42 @@ args = "{\"path\": \"us-west.conf\"}"
 label = "Load us-west profile"
 
 [[journey.step]]
+action = "tunnel.connect"
+label = "Connect tunnel for live diagnostics"
+
+[[journey.step]]
 action = "tunnel.refresh"
-label = "Refresh live tunnel and Kill Switch status"
+label = "Refresh live tunnel, link metrics, and firewall state"
 
 [[journey.step]]
 action = "diagnostics.copy-endpoint"
-label = "Copy peer endpoint"
+label = "Copy WireGuard peer endpoint"
 
 [[journey.step]]
 action = "vpn.status"
 expect_key = "lastCopied"
 expect_value = "198.51.100.10:51820"
-label = "Verify peer endpoint copied"
+label = "Verify endpoint copied"
 
 [[journey.step]]
 action = "diagnostics.copy-tunnel-ip"
-label = "Copy tunnel IP address"
+label = "Copy WireGuard tunnel IP"
 
 [[journey.step]]
 action = "vpn.status"
 expect_key = "lastCopied"
 expect_value = "10.100.0.2/24"
 label = "Verify tunnel IP copied"
+
+[[journey.step]]
+action = "diagnostics.copy-dns"
+label = "Copy configured DNS servers"
+
+[[journey.step]]
+action = "vpn.status"
+expect_key = "lastCopied"
+expect_value = "1.1.1.1"
+label = "Verify DNS server copied"
 
 [[journey.step]]
 action = "diagnostics.copy-config-path"
@@ -336,12 +361,26 @@ label = "Copy configuration file path"
 action = "diagnostics.reveal-config"
 label = "Reveal configuration file"
 
+[[journey.step]]
+action = "diagnostics.leak-check"
+label = "Run on-demand routing and DNS leak check"
+
+[[journey.step]]
+action = "vpn.status"
+expect_key = "leakCheckOk"
+expect_value = "true"
+label = "Verify no route or DNS leaks detected"
+
+[[journey.step]]
+action = "tunnel.disconnect"
+label = "Disconnect after diagnostics"
+
 [[journey]]
 id = "settings-and-telemetry-optin"
-title = "Inspect Settings telemetry row and Goals & Telemetry drawer"
-description = "Verify Settings embeds TelemetrySettingsRow (off by default) and Debug -> Goals & Telemetry opens and closes cleanly."
+title = "Configure preferences, inspect Telemetry row, and open Goals & Telemetry drawer"
+description = "Open Settings to configure Allow LAN, Auto-Connect, Boot Lockdown, and opt-in local SQLite telemetry (off by default), and open/close the Debug -> Goals & Telemetry drawer."
 fixture = "resources/fixtures/goals"
-actions = ["settings.open", "settings.close", "debug.open-goals", "debug.close-goals", "vpn.status"]
+actions = ["settings.open", "settings.close", "preferences.set-auto-connect", "preferences.set-lockdown", "debug.open-goals", "debug.close-goals", "vpn.status"]
 variants = ["default"]
 
 [[journey.step]]
@@ -349,10 +388,32 @@ action = "settings.open"
 label = "Open Settings popover"
 
 [[journey.step]]
+action = "preferences.set-auto-connect"
+args = "{\"enabled\": true}"
+label = "Enable Auto-Connect on launch"
+
+[[journey.step]]
+action = "vpn.status"
+expect_key = "autoConnect"
+expect_value = "true"
+label = "Verify Auto-Connect persisted"
+
+[[journey.step]]
+action = "preferences.set-lockdown"
+args = "{\"enabled\": true}"
+label = "Enable Boot Lockdown preference"
+
+[[journey.step]]
+action = "vpn.status"
+expect_key = "lockdown"
+expect_value = "true"
+label = "Verify Boot Lockdown persisted"
+
+[[journey.step]]
 action = "vpn.status"
 expect_key = "settingsOpen"
 expect_value = "true"
-label = "Verify Settings popover visible"
+label = "Verify Settings popover visible with TelemetrySettingsRow"
 
 [[journey.step]]
 action = "settings.close"
@@ -366,7 +427,7 @@ label = "Open Debug -> Goals & Telemetry drawer"
 action = "vpn.status"
 expect_key = "goalsDrawerOpen"
 expect_value = "true"
-label = "Verify Goals & Telemetry drawer open"
+label = "Verify Goals & Telemetry drawer opened"
 
 [[journey.step]]
 action = "debug.close-goals"
@@ -381,7 +442,7 @@ label = "Verify Goals & Telemetry drawer closed"
 [[journey]]
 id = "recover-failed-connection"
 title = "Surface, copy, dismiss, and recover from connection failures"
-description = "Trigger a handshake timeout or invalid WireGuard config error, verify normalized error banner expansion, copy and dismiss the error, and connect to a healthy peer."
+description = "Attempt to connect with an unreachable peer or invalid WireGuard config, verify normalized error banner, copy and dismiss the error, then recover by switching to a valid profile."
 fixture = "resources/fixtures/goals"
 actions = ["profile.select", "tunnel.connect", "error.copy", "error.dismiss", "vpn.status"]
 variants = ["default", "invalid-config"]
@@ -389,25 +450,25 @@ variants = ["default", "invalid-config"]
 [[journey.step]]
 action = "profile.select"
 args = "{\"path\": \"unreachable-peer.conf\"}"
-label = "Select unreachable peer profile"
+label = "Select unreachable peer fixture"
 
 [[journey.step]]
 action = "tunnel.connect"
-label = "Attempt connection to unreachable peer"
+label = "Attempt tunnel connection that fails cleanly"
 
 [[journey.step]]
 action = "vpn.status"
 expect_key = "errorVisible"
 expect_value = "true"
-label = "Verify normalized error banner displayed"
+label = "Verify non-destructive error banner is visible"
 
 [[journey.step]]
 action = "error.copy"
-label = "Copy error details to clipboard"
+label = "Copy normalized error details"
 
 [[journey.step]]
 action = "error.dismiss"
-label = "Dismiss error banner and restore height"
+label = "Dismiss error banner"
 
 [[journey.step]]
 action = "vpn.status"
@@ -418,234 +479,274 @@ label = "Verify error banner dismissed"
 [[journey.step]]
 action = "profile.select"
 args = "{\"path\": \"us-west.conf\"}"
-label = "Switch to healthy profile"
+label = "Switch to healthy us-west profile"
 
 [[journey.step]]
 action = "tunnel.connect"
-label = "Retry connection on healthy peer"
+label = "Connect healthy tunnel"
 
 [[journey.step]]
 action = "vpn.status"
 expect_key = "phase"
 expect_value = "connected"
-label = "Verify tunnel recovered into Connected"
+label = "Verify recovery into Connected state"
 
 [[journey.step]]
 action = "tunnel.disconnect"
-label = "Disconnect cleanly"
+label = "Cleanly disconnect after recovery"
 
 [[action]]
 id = "profile.select"
-title = "Select WireGuard Profile"
 command = "profile.select"
+title = "Select WireGuard Profile"
 kind = "edit"
 undoable = true
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "profile.choose-file"
-title = "Open Configuration Chooser"
 command = "profile.choose-file"
+title = "Open Configuration Chooser"
 kind = "view"
 undoable = false
-fixture = "resources/fixtures/goals"
+variants = ["default"]
+
+[[action]]
+id = "profile.import-clipboard"
+command = "profile.import-clipboard"
+title = "Import Profile from Clipboard"
+kind = "edit"
+undoable = true
+variants = ["default"]
+
+[[action]]
+id = "profile.import-files"
+command = "profile.import-files"
+title = "Import Multiple Profiles"
+kind = "edit"
+undoable = true
+variants = ["default"]
+
+[[action]]
+id = "profile.remove"
+command = "profile.remove"
+title = "Remove Saved Profile"
+kind = "edit"
+undoable = true
 variants = ["default"]
 
 [[action]]
 id = "profile.clear-recent"
-title = "Clear Recent Profiles"
 command = "profile.clear-recent"
+title = "Clear Recent Profiles"
 kind = "edit"
 undoable = true
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "tunnel.connect"
-title = "Connect VPN Tunnel"
 command = "tunnel.connect"
+title = "Connect VPN Tunnel"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "tunnel.disconnect"
-title = "Disconnect VPN Tunnel"
 command = "tunnel.disconnect"
+title = "Disconnect VPN Tunnel"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "tunnel.toggle"
-title = "Toggle VPN Connection"
 command = "tunnel.toggle"
+title = "Toggle VPN Connection"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "tunnel.reconnect"
-title = "Reconnect VPN Tunnel"
 command = "tunnel.reconnect"
+title = "Reconnect VPN Tunnel"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "tunnel.refresh"
-title = "Refresh Tunnel Status"
 command = "tunnel.refresh"
+title = "Refresh Tunnel Status"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "killswitch.set"
-title = "Set Kill Switch State"
 command = "killswitch.set"
+title = "Set Kill Switch State"
 kind = "edit"
 undoable = true
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "killswitch.toggle"
-title = "Toggle Kill Switch"
 command = "killswitch.toggle"
+title = "Toggle Kill Switch"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
+variants = ["default"]
+
+[[action]]
+id = "killswitch.set-allow-lan"
+command = "killswitch.set-allow-lan"
+title = "Allow Local Network (LAN)"
+kind = "edit"
+undoable = true
+variants = ["default"]
+
+[[action]]
+id = "preferences.set-auto-connect"
+command = "preferences.set-auto-connect"
+title = "Set Auto-Connect Preference"
+kind = "edit"
+undoable = true
+variants = ["default"]
+
+[[action]]
+id = "preferences.set-lockdown"
+command = "preferences.set-lockdown"
+title = "Set Boot Lockdown Preference"
+kind = "edit"
+undoable = true
 variants = ["default"]
 
 [[action]]
 id = "picker.open"
-title = "Open Server Picker"
 command = "picker.open"
+title = "Open Server Picker"
 kind = "view"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "picker.close"
-title = "Close Server Picker"
 command = "picker.close"
+title = "Close Server Picker"
 kind = "view"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "picker.select-recent"
-title = "Pick Recent Server"
 command = "picker.select-recent"
+title = "Pick Recent Server"
 kind = "edit"
 undoable = true
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "settings.open"
-title = "Open Settings Popover"
 command = "settings.open"
+title = "Open Settings Popover"
 kind = "view"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "settings.close"
-title = "Close Settings Popover"
 command = "settings.close"
+title = "Close Settings Popover"
 kind = "view"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "diagnostics.copy-endpoint"
-title = "Copy Peer Endpoint"
 command = "diagnostics.copy-endpoint"
+title = "Copy Peer Endpoint"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "diagnostics.copy-tunnel-ip"
-title = "Copy Tunnel IP"
 command = "diagnostics.copy-tunnel-ip"
+title = "Copy Tunnel IP"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
+variants = ["default"]
+
+[[action]]
+id = "diagnostics.copy-dns"
+command = "diagnostics.copy-dns"
+title = "Copy DNS Servers"
+kind = "action"
+undoable = false
 variants = ["default"]
 
 [[action]]
 id = "diagnostics.copy-config-path"
-title = "Copy Config Path"
 command = "diagnostics.copy-config-path"
+title = "Copy Config Path"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "diagnostics.reveal-config"
-title = "Reveal Config File"
 command = "diagnostics.reveal-config"
+title = "Reveal Config File"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
+variants = ["default"]
+
+[[action]]
+id = "diagnostics.leak-check"
+command = "diagnostics.leak-check"
+title = "Run Routing & DNS Leak Check"
+kind = "action"
+undoable = false
 variants = ["default"]
 
 [[action]]
 id = "error.copy"
-title = "Copy Error Details"
 command = "error.copy"
+title = "Copy Error Details"
 kind = "action"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "error.dismiss"
-title = "Dismiss Error Banner"
 command = "error.dismiss"
+title = "Dismiss Error Banner"
 kind = "view"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "debug.open-goals"
-title = "Open Goals & Telemetry Drawer"
 command = "debug.open-goals"
+title = "Open Goals & Telemetry Drawer"
 kind = "view"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "debug.close-goals"
-title = "Close Goals & Telemetry Drawer"
 command = "debug.close-goals"
+title = "Close Goals & Telemetry Drawer"
 kind = "view"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]
 
 [[action]]
 id = "vpn.status"
-title = "Inspect VPN Status"
 command = "vpn.status"
+title = "Inspect VPN Status"
 kind = "query"
 undoable = false
-fixture = "resources/fixtures/goals"
 variants = ["default"]

@@ -1,0 +1,422 @@
+//! Off-UI-thread background jobs for BTRVPN tunnel, settings, Kill Switch,
+//! clipboard import, leak diagnostics, and file-manager reveal actions.
+
+import Library.Core.Collections.Vector;
+import Library.Core.Time.DateTime;
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Process;
+import Library.UI.Native.BackgroundDispatch;
+import Library.UI.Native.IApplication;
+
+import ./Clipboard.btrc;
+import ./Diagnostics.btrc;
+import ./KillSwitch.btrc;
+import ./Profile.btrc;
+import ./Settings.btrc;
+import ./Tunnel.btrc;
+import ./VpnState.btrc;
+
+/// Callbacks delivered back to `VpnSession` on `@ui` when background work completes.
+interface IVpnWorkHost {
+	@ui void finishTunnelWork(VpnTunnelWork work);
+	@ui void finishClipboardCopy(bool copied, bool forErrorBanner);
+	@ui void finishClipboardImport(VpnClipboardImportWork work);
+	@ui void finishLeakCheck(LeakCheckResult result, long long generation);
+	@ui void onIdleRefreshTick();
+	@ui void onUptimeTick();
+	@ui void resetCopyConfirmation(long long token);
+}
+
+/// Off-UI-thread tunnel / settings / Kill Switch / metrics job executed via `GUI.dispatchBackground`.
+class VpnTunnelWork implements IBackgroundWork {
+	public VpnWorkKind kind;
+	public long long generation;
+	public Settings settings;
+	public ITunnel tunnel;
+	public IKillSwitch killSwitch;
+	public string requestedFile;
+	public Vector<string> requestedFiles = [];
+	public bool requestedFlag;
+	public string file = "";
+	public Vector<string> recentFiles = [];
+	public bool killSwitchDesired = false;
+	public bool allowLan = false;
+	public bool autoConnect = false;
+	public bool lockdown = false;
+	public KillSwitchStatus killSwitchStatus = KillSwitchStatus.off("unknown", false);
+	public long long connectedSinceEpoch = 0LL;
+	public WireGuardProfile profile = WireGuardProfile.empty();
+	public TunnelState state = TUNNEL_DOWN;
+	public TunnelMetrics metrics = TunnelMetrics.unavailable();
+	public string problem = "";
+	public bool hasProblem = false;
+
+	public VpnTunnelWork(VpnWorkKind kind, long long generation, Settings settings, ITunnel tunnel, IKillSwitch killSwitch, string requestedFile = "", bool requestedFlag = false, Vector<string>? requestedFiles = null) {
+		self.kind = kind;
+		self.generation = generation;
+		self.settings = settings;
+		self.tunnel = tunnel;
+		self.killSwitch = killSwitch;
+		self.requestedFile = requestedFile;
+		self.requestedFlag = requestedFlag;
+		if (requestedFiles != null) {
+			for item in requestedFiles { self.requestedFiles.push(item); }
+		}
+	}
+
+	private void refreshKillSwitchRuleForTarget(string targetFile, bool allowLanFlag) {
+		KillSwitchStatus currentKs = self.killSwitch.status();
+		if (!currentKs.isArmed() || targetFile.isEmpty()) { return; }
+		WireGuardProfile targetProfile = WireGuardProfile.fromFile(targetFile);
+		KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(self.tunnel.interfaceName(), targetProfile.endpoint, allowLanFlag, true);
+		self.killSwitch.enable(spec);
+	}
+
+	private void applyKillSwitchAndPrefs(SettingsSnapshot pre) {
+		if (self.kind == VPN_WORK_SET_KILL_SWITCH) {
+			try {
+				if (self.requestedFlag) {
+					WireGuardProfile currentProfile = WireGuardProfile.fromFile(pre.file);
+					KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(self.tunnel.interfaceName(), currentProfile.endpoint, pre.allowLan, true);
+					KillSwitchStatus applied = self.killSwitch.enable(spec);
+					if (!applied.isArmed()) {
+						throw applied.detail.isEmpty() ? "Kill Switch firewall rule verification failed." : applied.detail;
+					}
+					self.settings.setKillSwitch(true);
+				} else {
+					self.killSwitch.disable();
+					self.settings.setKillSwitch(false);
+				}
+			} catch (string error) {
+				self.problem = error;
+				self.hasProblem = true;
+				if (self.requestedFlag) {
+					try { self.settings.setKillSwitch(false); } catch (string ignored) {}
+				}
+			}
+		} else if (self.kind == VPN_WORK_SET_ALLOW_LAN) {
+			try {
+				self.settings.setAllowLan(self.requestedFlag);
+				self.refreshKillSwitchRuleForTarget(pre.file, self.requestedFlag);
+			} catch (string error) {
+				self.problem = error;
+				self.hasProblem = true;
+			}
+		} else if (self.kind == VPN_WORK_SET_AUTO_CONNECT) {
+			try { self.settings.setAutoConnect(self.requestedFlag); }
+			catch (string error) { self.problem = error; self.hasProblem = true; }
+		} else if (self.kind == VPN_WORK_SET_LOCKDOWN) {
+			try {
+				self.settings.setLockdown(self.requestedFlag);
+				if (self.requestedFlag && !self.killSwitch.status().isArmed()) {
+					WireGuardProfile currentProfile = WireGuardProfile.fromFile(pre.file);
+					KillSwitchRuleSpec spec = KillSwitchRuleSpec.fromEndpointText(self.tunnel.interfaceName(), currentProfile.endpoint, pre.allowLan, true);
+					KillSwitchStatus applied = self.killSwitch.enable(spec);
+					if (applied.isArmed()) { self.settings.setKillSwitch(true); }
+				}
+			} catch (string error) {
+				self.problem = error;
+				self.hasProblem = true;
+			}
+		}
+	}
+
+	public void run() {
+		SettingsSnapshot pre = self.settings.load();
+		if (self.kind == VPN_WORK_CHOOSE_SAVE) {
+			try { self.settings.choose(self.requestedFile); }
+			catch (string error) { self.problem = error; self.hasProblem = true; }
+		} else if (self.kind == VPN_WORK_IMPORT_FILES) {
+			try { self.settings.importProfiles(self.requestedFiles); }
+			catch (string error) { self.problem = error; self.hasProblem = true; }
+		} else if (self.kind == VPN_WORK_REMOVE_PROFILE) {
+			try { self.settings.removeProfile(self.requestedFile); }
+			catch (string error) { self.problem = error; self.hasProblem = true; }
+		} else if (self.kind == VPN_WORK_CLEAR_RECENT) {
+			try { self.settings.clearRecent(); }
+			catch (string error) { self.problem = error; self.hasProblem = true; }
+		} else if (self.kind == VPN_WORK_RESTORE_PROFILES) {
+			try { self.settings.restoreProfiles(self.requestedFile, self.requestedFiles); }
+			catch (string error) { self.problem = error; self.hasProblem = true; }
+		} else if (self.kind == VPN_WORK_SET_KILL_SWITCH || self.kind == VPN_WORK_SET_ALLOW_LAN || self.kind == VPN_WORK_SET_AUTO_CONNECT || self.kind == VPN_WORK_SET_LOCKDOWN) {
+			self.applyKillSwitchAndPrefs(pre);
+		} else if (self.kind == VPN_WORK_SWITCH_CONNECT) {
+			try {
+				string target = self.requestedFile.isEmpty() ? pre.file : self.requestedFile;
+				self.refreshKillSwitchRuleForTarget(target, pre.allowLan);
+				self.tunnel.connect(target);
+				self.settings.chooseAndMarkConnected(self.requestedFile, DateTime.nowUtc().toUnix());
+			} catch (string error) {
+				self.problem = error;
+				self.hasProblem = true;
+				if (self.tunnel.state() == TUNNEL_DOWN) {
+					try { self.settings.chooseAndMarkConnected(self.requestedFile, 0LL); } catch (string ignored) {}
+				} else if (!self.requestedFile.isEmpty()) {
+					try { self.settings.choose(self.requestedFile); } catch (string ignored) {}
+				}
+			}
+		} else if (self.kind == VPN_WORK_CONNECT) {
+			try {
+				string target = self.requestedFile.isEmpty() ? pre.file : self.requestedFile;
+				self.refreshKillSwitchRuleForTarget(target, pre.allowLan);
+				self.tunnel.connect(target);
+				self.settings.setConnectedSince(DateTime.nowUtc().toUnix());
+			} catch (string error) {
+				self.problem = error;
+				self.hasProblem = true;
+				if (self.tunnel.state() == TUNNEL_DOWN) {
+					try { self.settings.clearConnectedSince(); } catch (string ignored) {}
+				}
+			}
+		} else if (self.kind == VPN_WORK_DISCONNECT) {
+			try {
+				self.tunnel.disconnect();
+				self.settings.clearConnectedSince();
+			} catch (string error) {
+				self.problem = error;
+				self.hasProblem = true;
+			}
+		}
+		SettingsSnapshot snapshot = self.settings.load();
+		self.file = snapshot.file;
+		self.recentFiles = snapshot.recentFiles;
+		self.killSwitchDesired = snapshot.killSwitch;
+		self.allowLan = snapshot.allowLan;
+		self.autoConnect = snapshot.autoConnect;
+		self.lockdown = snapshot.lockdown;
+		self.connectedSinceEpoch = snapshot.connectedSinceEpoch;
+		try {
+			self.killSwitchStatus = self.killSwitch.status();
+		} catch (string error) {
+			self.killSwitchStatus = KillSwitchStatus.failed("firewall", false, error);
+		}
+		if (self.kind != VPN_WORK_SET_KILL_SWITCH && self.kind != VPN_WORK_SET_ALLOW_LAN && self.kind != VPN_WORK_SET_AUTO_CONNECT && self.kind != VPN_WORK_SET_LOCKDOWN) {
+			self.profile = WireGuardProfile.fromFile(self.file);
+			self.state = self.tunnel.state();
+			if (self.state == TUNNEL_UP) {
+				try { self.metrics = self.tunnel.metrics(); } catch (string ignored) {}
+				if (self.connectedSinceEpoch <= 0LL) {
+					long long nowSec = DateTime.nowUtc().toUnix();
+					self.connectedSinceEpoch = nowSec;
+					try { self.settings.setConnectedSince(nowSec); } catch (string ignored) {}
+				}
+			} else {
+				self.metrics = TunnelMetrics.unavailable();
+				if (self.state == TUNNEL_DOWN && self.connectedSinceEpoch > 0LL) {
+					self.connectedSinceEpoch = 0LL;
+					try { self.settings.clearConnectedSince(); } catch (string ignored) {}
+				}
+			}
+		}
+	}
+}
+
+class VpnTunnelCompletion implements IBackgroundCompletion {
+	private IVpnWorkHost host;
+	private VpnTunnelWork work;
+
+	public VpnTunnelCompletion(IVpnWorkHost host, VpnTunnelWork work) {
+		self.host = host;
+		self.work = work;
+	}
+
+	public @ui void onComplete() { self.host.finishTunnelWork(self.work); }
+
+	public @ui void onError(string error) {
+		self.work.problem = error;
+		self.work.hasProblem = true;
+		self.host.finishTunnelWork(self.work);
+	}
+}
+
+/// Reads clipboard off `@ui`, validates `.conf`, stages in 0700/0600 managed profiles dir, and updates settings.
+class VpnClipboardImportWork implements IBackgroundWork {
+	public long long generation;
+	public Settings settings;
+	public string explicitContent;
+	public string nameHint;
+	public string importedPath = "";
+	public Vector<string> recentFiles = [];
+	public WireGuardProfile profile = WireGuardProfile.empty();
+	public string problem = "";
+	public bool hasProblem = false;
+
+	public VpnClipboardImportWork(long long generation, Settings settings, string explicitContent = "", string nameHint = "") {
+		self.generation = generation;
+		self.settings = settings;
+		self.explicitContent = explicitContent;
+		self.nameHint = nameHint;
+	}
+
+	public void run() {
+		try {
+			string content = self.explicitContent.isEmpty() ? Clipboard.paste() : self.explicitContent;
+			string staged = TunnelSecretFile.stageImportedProfile(self.settings.profilesDir(), self.nameHint, content);
+			self.settings.choose(staged);
+			SettingsSnapshot snap = self.settings.load();
+			self.importedPath = snap.file;
+			self.recentFiles = snap.recentFiles;
+			self.profile = WireGuardProfile.fromFile(snap.file);
+		} catch (string error) {
+			self.problem = error;
+			self.hasProblem = true;
+		}
+	}
+}
+
+class VpnClipboardImportCompletion implements IBackgroundCompletion {
+	private IVpnWorkHost host;
+	private VpnClipboardImportWork work;
+
+	public VpnClipboardImportCompletion(IVpnWorkHost host, VpnClipboardImportWork work) {
+		self.host = host;
+		self.work = work;
+	}
+
+	public @ui void onComplete() { self.host.finishClipboardImport(self.work); }
+
+	public @ui void onError(string error) {
+		self.work.problem = error;
+		self.work.hasProblem = true;
+		self.host.finishClipboardImport(self.work);
+	}
+}
+
+/// Runs `ILeakChecker` off `@ui` and posts the verdict back to the UI thread.
+class VpnLeakCheckWork implements IBackgroundWork {
+	public long long generation;
+	public ILeakChecker checker;
+	public ITunnel tunnel;
+	public WireGuardProfile profile;
+	public TunnelState tunnelState;
+	public LeakCheckResult result = LeakCheckResult.idle();
+
+	public VpnLeakCheckWork(long long generation, ILeakChecker checker, ITunnel tunnel, WireGuardProfile profile, TunnelState tunnelState) {
+		self.generation = generation;
+		self.checker = checker;
+		self.tunnel = tunnel;
+		self.profile = profile;
+		self.tunnelState = tunnelState;
+	}
+
+	public void run() {
+		try {
+			string iface = self.tunnel.interfaceName();
+			self.result = self.checker.run(self.profile, self.tunnelState, iface);
+		} catch (string error) {
+			self.result = LeakCheckResult(true, false, "", "Unavailable", null, null, false, false, DateTime.nowUtc().toUnix(), f"Check failed: {error}");
+		}
+	}
+}
+
+class VpnLeakCheckCompletion implements IBackgroundCompletion {
+	private IVpnWorkHost host;
+	private VpnLeakCheckWork work;
+
+	public VpnLeakCheckCompletion(IVpnWorkHost host, VpnLeakCheckWork work) {
+		self.host = host;
+		self.work = work;
+	}
+
+	public @ui void onComplete() { self.host.finishLeakCheck(self.work.result, self.work.generation); }
+
+	public @ui void onError(string error) { self.host.finishLeakCheck(LeakCheckResult(true, false, "", "Unavailable", null, null, false, false, 0LL, f"Check failed: {error}"), self.work.generation); }
+}
+
+class VpnClipboardWork implements IBackgroundWork {
+	public string text;
+	public bool copied = false;
+
+	public VpnClipboardWork(string text) { self.text = text; }
+
+	public void run() { self.copied = Clipboard.copy(self.text); }
+}
+
+class VpnClipboardCompletion implements IBackgroundCompletion {
+	private IVpnWorkHost host;
+	private VpnClipboardWork work;
+	private bool forErrorBanner;
+
+	public VpnClipboardCompletion(IVpnWorkHost host, VpnClipboardWork work, bool forErrorBanner) {
+		self.host = host;
+		self.work = work;
+		self.forErrorBanner = forErrorBanner;
+	}
+
+	public @ui void onComplete() { self.host.finishClipboardCopy(self.work.copied, self.forErrorBanner); }
+
+	public @ui void onError(string error) { self.host.finishClipboardCopy(false, self.forErrorBanner); }
+}
+
+class VpnRevealConfigWork implements IBackgroundWork {
+	private string path;
+
+	public VpnRevealConfigWork(string path) { self.path = path; }
+
+	public void run() {
+		if (self.path.isEmpty()) { return; }
+		try {
+			if (Platform.isApple()) {
+				ChildProcess.run("open", ["-R", self.path], timeoutMilliseconds=5000);
+			} else {
+				string dir = PathTools.dirname(self.path);
+				if (!dir.isEmpty()) { ChildProcess.run("xdg-open", [dir], timeoutMilliseconds=5000); }
+			}
+		} catch (string ignored) {}
+	}
+}
+
+class VpnRevealFolderWork implements IBackgroundWork {
+	private string folder;
+
+	public VpnRevealFolderWork(string folder) { self.folder = folder; }
+
+	public void run() {
+		if (self.folder.isEmpty()) { return; }
+		try {
+			FileSystem.mkdirp(self.folder, 0o700);
+			if (Platform.isApple()) {
+				ChildProcess.run("open", [self.folder], timeoutMilliseconds=5000);
+			} else {
+				ChildProcess.run("xdg-open", [self.folder], timeoutMilliseconds=5000);
+			}
+		} catch (string ignored) {}
+	}
+}
+
+class VpnNoOpCompletion implements IBackgroundCompletion {
+	public VpnNoOpCompletion() {}
+
+	public @ui void onComplete() {}
+
+	public @ui void onError(string error) {}
+}
+
+class VpnIdleRefreshWork implements IApplicationWork {
+	private IVpnWorkHost host;
+
+	public VpnIdleRefreshWork(IVpnWorkHost host) { self.host = host; }
+
+	public @ui void run() { self.host.onIdleRefreshTick(); }
+}
+
+class VpnUptimeTickWork implements IApplicationWork {
+	private IVpnWorkHost host;
+
+	public VpnUptimeTickWork(IVpnWorkHost host) { self.host = host; }
+
+	public @ui void run() { self.host.onUptimeTick(); }
+}
+
+class VpnCopyResetWork implements IApplicationWork {
+	private IVpnWorkHost host;
+	private long long token;
+
+	public VpnCopyResetWork(IVpnWorkHost host, long long token) {
+		self.host = host;
+		self.token = token;
+	}
+
+	public @ui void run() { self.host.resetCopyConfirmation(self.token); }
+}

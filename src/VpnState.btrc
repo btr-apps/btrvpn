@@ -1,0 +1,349 @@
+//! Shared UI phase enums, status JSON builder, menu builder, chrome styler, and sandbox snapshot.
+
+import Library.Core.Collections.Vector;
+import Library.Core.Data.JSON;
+import Library.Core.Text.Strings;
+import Library.Media.Image;
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.UI.Native.App;
+import Library.UI.Native.IButton;
+import Library.UI.Native.ILabel;
+import Library.UI.Native.IPanel;
+import Library.UI.Native.IView;
+import Library.UI.Native.KeyChords;
+import Library.UI.Native.Menu;
+
+import ./Commands.btrc;
+import ./Diagnostics.btrc;
+import ./KillSwitch.btrc;
+import ./Profile.btrc;
+import ./Tunnel.btrc;
+
+enum VpnUiPhase {
+	VPN_UI_FIRST_RUN,
+	VPN_UI_DISCONNECTED,
+	VPN_UI_CONNECTING,
+	VPN_UI_CONNECTED,
+	VPN_UI_RECONNECTING,
+	VPN_UI_DISCONNECTING
+};
+
+enum VpnActionKind {
+	VPN_ACTION_NONE,
+	VPN_ACTION_CONNECT,
+	VPN_ACTION_RECONNECT,
+	VPN_ACTION_DISCONNECT
+};
+
+enum VpnWorkKind {
+	VPN_WORK_REFRESH,
+	VPN_WORK_CONNECT,
+	VPN_WORK_SWITCH_CONNECT,
+	VPN_WORK_DISCONNECT,
+	VPN_WORK_CHOOSE_SAVE,
+	VPN_WORK_IMPORT_FILES,
+	VPN_WORK_REMOVE_PROFILE,
+	VPN_WORK_CLEAR_RECENT,
+	VPN_WORK_SET_KILL_SWITCH,
+	VPN_WORK_SET_ALLOW_LAN,
+	VPN_WORK_SET_AUTO_CONNECT,
+	VPN_WORK_SET_LOCKDOWN,
+	VPN_WORK_RESTORE_PROFILES
+};
+
+enum VpnMenuAction {
+	VPN_MENU_FILE_CHOOSE = 101,
+	VPN_MENU_FILE_CLOSE = 102,
+	VPN_MENU_FILE_SWITCH_SERVER = 103,
+	VPN_MENU_FILE_SETTINGS = 104,
+	VPN_MENU_FILE_PASTE_CLIPBOARD = 105,
+	VPN_MENU_EDIT_UNDO = 151,
+	VPN_MENU_EDIT_REDO = 152,
+	VPN_MENU_TUNNEL_PRIMARY = 201,
+	VPN_MENU_TUNNEL_REFRESH = 202,
+	VPN_MENU_TUNNEL_COPY_ENDPOINT = 203,
+	VPN_MENU_TUNNEL_COPY_PATH = 204,
+	VPN_MENU_TUNNEL_COPY_ADDRESS = 205,
+	VPN_MENU_TUNNEL_REVEAL_CONFIG = 206,
+	VPN_MENU_TUNNEL_RECONNECT = 207,
+	VPN_MENU_TUNNEL_KILL_SWITCH = 208,
+	VPN_MENU_TUNNEL_ALLOW_LAN = 209,
+	VPN_MENU_TUNNEL_COPY_DNS = 210,
+	VPN_MENU_TUNNEL_LEAK_CHECK = 211,
+	VPN_MENU_RECENT_BASE = 300,
+	VPN_MENU_RECENT_CLEAR = 310,
+	VPN_MENU_RECENT_EMPTY = 311,
+	VPN_MENU_DEBUG_GOALS = 401
+};
+
+/// Saved real-user window state preserved across non-destructive `GoalSandbox` playback.
+class VpnSandboxSnapshot {
+	public string file;
+	public Vector<string> recentFiles;
+	public bool killSwitchDesired;
+	public bool allowLan;
+	public bool autoConnect;
+	public bool lockdown;
+	public KillSwitchStatus killSwitchStatus;
+	public WireGuardProfile profile;
+	public TunnelState tunnelState;
+	public TunnelMetrics metrics;
+	public LeakCheckResult leakResult;
+	public long long connectedSinceEpochSec;
+	public string rawProblem;
+	public NormalizedError? activeError;
+	public bool copiedFeedback;
+	public string lastCopiedText;
+
+	public VpnSandboxSnapshot(string file, Vector<string> recentFiles, bool killSwitchDesired, bool allowLan, bool autoConnect, bool lockdown, KillSwitchStatus killSwitchStatus, WireGuardProfile profile, TunnelState tunnelState, TunnelMetrics metrics, LeakCheckResult leakResult, long long connectedSinceEpochSec, string rawProblem, NormalizedError? activeError, bool copiedFeedback, string lastCopiedText) {
+		self.file = file;
+		self.recentFiles = VpnProfileEdit.copyStrings(recentFiles);
+		self.killSwitchDesired = killSwitchDesired;
+		self.allowLan = allowLan;
+		self.autoConnect = autoConnect;
+		self.lockdown = lockdown;
+		self.killSwitchStatus = killSwitchStatus;
+		self.profile = profile;
+		self.tunnelState = tunnelState;
+		self.metrics = metrics;
+		self.leakResult = leakResult;
+		self.connectedSinceEpochSec = connectedSinceEpochSec;
+		self.rawProblem = rawProblem;
+		self.activeError = activeError;
+		self.copiedFeedback = copiedFeedback;
+		self.lastCopiedText = lastCopiedText;
+	}
+}
+
+/// Builds the non-secret JSON status payload for `vpn.status` and command results.
+class VpnStatusPayload {
+	class string phaseName(VpnUiPhase phase) {
+		if (phase == VPN_UI_FIRST_RUN) { return "first-run"; }
+		if (phase == VPN_UI_CONNECTING) { return "connecting"; }
+		if (phase == VPN_UI_CONNECTED) { return "connected"; }
+		if (phase == VPN_UI_RECONNECTING) { return "reconnecting"; }
+		if (phase == VPN_UI_DISCONNECTING) { return "disconnecting"; }
+		return "disconnected";
+	}
+
+	class string tunnelName(TunnelState state) {
+		if (state == TUNNEL_UP) { return "up"; }
+		if (state == TUNNEL_STARTING) { return "starting"; }
+		return "down";
+	}
+
+	class JSONValue build(VpnUiPhase phase, TunnelState tunnelState, WireGuardProfile profile, int recentCount, KillSwitchStatus ks, bool allowLan, bool autoConnect, bool lockdown, TunnelMetrics metrics, LeakCheckResult leak, NormalizedError? err, bool pickerOpen, bool settingsOpen, bool goalsOpen, bool telemetryOn, bool sandboxActive, string lastCopied) {
+		var obj = JSONValue.makeObject();
+		obj.set("phase", JSONValue.makeString(VpnStatusPayload.phaseName(phase)));
+		obj.set("tunnelState", JSONValue.makeString(VpnStatusPayload.tunnelName(tunnelState)));
+		obj.set("configured", JSONValue.makeBool(profile.configured()));
+		obj.set("profileName", JSONValue.makeString(profile.name));
+		obj.set("profilePath", JSONValue.makeString(profile.path));
+		obj.set("endpoint", JSONValue.makeString(profile.endpoint));
+		obj.set("address", JSONValue.makeString(profile.address));
+		obj.set("dns", JSONValue.makeString(profile.dns));
+		obj.set("routing", JSONValue.makeString(profile.routing));
+		obj.set("recentCount", JSONValue.makeInt(recentCount));
+		obj.set("killSwitchArmed", JSONValue.makeBool(ks.isArmed()));
+		obj.set("killSwitchBackend", JSONValue.makeString(ks.backend));
+		obj.set("killSwitchNeedsHelper", JSONValue.makeBool(ks.needsHelper()));
+		obj.set("allowLan", JSONValue.makeBool(allowLan));
+		obj.set("autoConnect", JSONValue.makeBool(autoConnect));
+		obj.set("lockdown", JSONValue.makeBool(lockdown));
+		obj.set("metricsAvailable", JSONValue.makeBool(metrics.available));
+		obj.set("rxBytes", JSONValue.makeIntegral((double)metrics.rxBytes));
+		obj.set("txBytes", JSONValue.makeIntegral((double)metrics.txBytes));
+		obj.set("latestHandshakeEpoch", JSONValue.makeIntegral((double)metrics.latestHandshakeEpoch));
+		obj.set("leakCheckCompleted", JSONValue.makeBool(leak.completed));
+		obj.set("leakCheckOk", JSONValue.makeBool(leak.ok));
+		obj.set("dnsLeakDetected", JSONValue.makeBool(leak.dnsLeakDetected));
+		obj.set("routeLeakDetected", JSONValue.makeBool(leak.routeLeakDetected));
+		obj.set("exitIp", JSONValue.makeString(leak.exitIp));
+		obj.set("leakCheckSummary", JSONValue.makeString(leak.summary));
+		obj.set("errorVisible", JSONValue.makeBool(err != null));
+		obj.set("errorHeadline", JSONValue.makeString(err != null ? err.headline : ""));
+		obj.set("serverPickerOpen", JSONValue.makeBool(pickerOpen));
+		obj.set("settingsOpen", JSONValue.makeBool(settingsOpen));
+		obj.set("goalsDrawerOpen", JSONValue.makeBool(goalsOpen));
+		obj.set("telemetryEnabled", JSONValue.makeBool(telemetryOn));
+		obj.set("sandboxActive", JSONValue.makeBool(sandboxActive));
+		obj.set("lastCopied", JSONValue.makeString(lastCopied));
+		return obj;
+	}
+}
+
+/// Builds BTRVPN's system menu bar (File, Edit, Tunnel, Debug) and profile context menu.
+class VpnMenuBuilder {
+	class string shortcutText(string key, bool apple = Platform.isApple()) { return apple ? f"Cmd+{key}" : f"Ctrl+{key}"; }
+
+	class string confirmKeyText(bool apple = Platform.isApple()) { return apple ? "Return" : "Enter"; }
+
+	class string revealConfigLabel() { return Platform.isApple() ? "Reveal Config in Finder" : "Reveal Config in File Manager"; }
+
+	class string recentMenuTitleFor(Vector<string> recentFiles, string path, int count) {
+		string stem = WireGuardProfile.displayNameForPath(path);
+		int dupCount = 0;
+		for (int i = 0; i < count; i++) {
+			if (WireGuardProfile.displayNameForPath(recentFiles.get(i)) == stem) { dupCount++; }
+		}
+		if (dupCount > 1) {
+			string parent = PathTools.basename(PathTools.dirname(path));
+			if (!parent.isEmpty()) { return f"{stem} ({parent})"; }
+		}
+		return stem;
+	}
+
+	class Menu buildRecentProfilesMenu(Vector<string> recentFiles, string activeFile, bool canSwitch) {
+		var recentMenu = Menu("Recent Profiles");
+		if (recentFiles.isEmpty()) {
+			recentMenu.add((int)VPN_MENU_RECENT_EMPTY, "No Recent Profiles", false);
+			return recentMenu;
+		}
+		int count = recentFiles.length < 5 ? recentFiles.length : 5;
+		for (int i = 0; i < count; i++) {
+			string path = recentFiles.get(i);
+			string title = VpnMenuBuilder.recentMenuTitleFor(recentFiles, path, count);
+			bool isActive = !activeFile.isEmpty() && path == activeFile;
+			recentMenu.add((int)VPN_MENU_RECENT_BASE + i, title, canSwitch, isActive);
+		}
+		recentMenu.addSeparator();
+		recentMenu.add((int)VPN_MENU_RECENT_CLEAR, "Clear Recent", canSwitch);
+		return recentMenu;
+	}
+
+	class Menu buildProfileContextMenu(VpnUiPhase current, WireGuardProfile profile, Vector<string> recentFiles, string activeFile) {
+		bool canChange = current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED;
+		bool canSwitch = canChange || current == VPN_UI_CONNECTED;
+		bool canReveal = profile.configured() && profile.exists;
+		return Menu("Profile").add((int)VPN_MENU_FILE_CHOOSE, "Change Configuration…", canChange).add((int)VPN_MENU_FILE_PASTE_CLIPBOARD, "Paste Config from Clipboard…", canChange).addSubmenu(VpnMenuBuilder.buildRecentProfilesMenu(recentFiles, activeFile, canSwitch), canSwitch).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_ADDRESS, "Copy Tunnel IP", profile.hasAddress).add((int)VPN_MENU_TUNNEL_COPY_DNS, "Copy DNS Servers", profile.hasDns).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", profile.configured()).add((int)VPN_MENU_TUNNEL_REVEAL_CONFIG, VpnMenuBuilder.revealConfigLabel(), canReveal).addSeparator().add((int)VPN_MENU_TUNNEL_LEAK_CHECK, "Run Routing & DNS Leak Check", true).add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true);
+	}
+
+	class MenuBar buildMenuBar(VpnUiPhase current, WireGuardProfile profile, Vector<string> recentFiles, string activeFile, bool ksArmed, bool allowLan, bool canUndo, bool canRedo, bool goalsOpen) {
+		bool canChange = current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED;
+		bool canSwitch = canChange || current == VPN_UI_CONNECTED;
+		bool canPrimary = current != VPN_UI_DISCONNECTING;
+		bool canReconnect = current == VPN_UI_CONNECTED && profile.configured();
+		bool canReveal = profile.configured() && profile.exists;
+		string primaryLabel = "Connect";
+		KeyChord? primaryChord = KeyChord.parse("Primary+Enter");
+		if (current == VPN_UI_FIRST_RUN) { primaryLabel = "Choose WireGuard File…"; }
+		else if (current == VPN_UI_CONNECTING || current == VPN_UI_RECONNECTING) {
+			primaryLabel = "Cancel Connection";
+			primaryChord = KeyChord.parse("Primary+.");
+		} else if (current == VPN_UI_CONNECTED) { primaryLabel = "Disconnect"; }
+		else if (current == VPN_UI_DISCONNECTING) {
+			primaryLabel = "Disconnecting…";
+			primaryChord = null;
+		}
+		var fileMenu = Menu("File").add((int)VPN_MENU_FILE_CHOOSE, "Choose Configuration…", canChange, false, KeyChord.parse("Primary+O")).add((int)VPN_MENU_FILE_PASTE_CLIPBOARD, "Paste Config from Clipboard…", canChange, false, KeyChord.parse("Primary+Shift+V")).add((int)VPN_MENU_FILE_SWITCH_SERVER, "Switch Server…", canSwitch, false, KeyChord.parse("Primary+P")).addSubmenu(VpnMenuBuilder.buildRecentProfilesMenu(recentFiles, activeFile, canSwitch), canSwitch).addSeparator().add((int)VPN_MENU_FILE_SETTINGS, "Settings…", true, false, KeyChord.parse("Primary+,")).addSeparator().add((int)VPN_MENU_FILE_CLOSE, "Close Window", true, false, KeyChord.parse("Primary+W"));
+		var editMenu = Menu("Edit").add((int)VPN_MENU_EDIT_UNDO, "Undo", canUndo, false, KeyChord.parse("Primary+Z")).add((int)VPN_MENU_EDIT_REDO, "Redo", canRedo, false, KeyChord.parse("Primary+Shift+Z"));
+		var tunnelMenu = Menu("Tunnel").add((int)VPN_MENU_TUNNEL_PRIMARY, primaryLabel, canPrimary, false, primaryChord).add((int)VPN_MENU_TUNNEL_RECONNECT, "Reconnect", canReconnect).add((int)VPN_MENU_TUNNEL_KILL_SWITCH, "Kill Switch", true, ksArmed).add((int)VPN_MENU_TUNNEL_ALLOW_LAN, "Allow Local Network (LAN)", true, allowLan).add((int)VPN_MENU_TUNNEL_LEAK_CHECK, "Run Leak Check", true, false, KeyChord.parse("Primary+L")).add((int)VPN_MENU_TUNNEL_REFRESH, "Refresh Status", true, false, KeyChord.parse("Primary+R")).addSeparator().add((int)VPN_MENU_TUNNEL_COPY_ENDPOINT, "Copy Endpoint", profile.hasEndpoint).add((int)VPN_MENU_TUNNEL_COPY_ADDRESS, "Copy Tunnel IP", profile.hasAddress).add((int)VPN_MENU_TUNNEL_COPY_DNS, "Copy DNS Servers", profile.hasDns).add((int)VPN_MENU_TUNNEL_COPY_PATH, "Copy Config Path", profile.configured()).add((int)VPN_MENU_TUNNEL_REVEAL_CONFIG, VpnMenuBuilder.revealConfigLabel(), canReveal);
+		var debugMenu = Menu("Debug").add((int)VPN_MENU_DEBUG_GOALS, "Goals & Telemetry…", true, goalsOpen, KeyChord.parse("Primary+Shift+G"));
+		return MenuBar("BTRVPN").add(fileMenu).add(editMenu).add(tunnelMenu).add(debugMenu);
+	}
+}
+
+/// Applies dark-studio fill, border, text, and cursor tokens to BTRVPN chrome controls.
+class VpnChromeStyler {
+	class @ui void stylePrimary(IPanel surface, ILabel label, VpnUiPhase current, bool hovered, bool pressed) {
+		if (current == VPN_UI_CONNECTED) {
+			RGBA fill = pressed ? RGBA(186, 44, 34, 255) : (hovered ? RGBA(235, 75, 68, 255) : RGBA(217, 56, 41, 255));
+			surface.setFill(fill);
+			surface.setBorder(RGBA(255, 118, 108, 115), 1.0);
+			label.setTextColor(RGBA(255, 255, 255, 255));
+		} else if (current == VPN_UI_CONNECTING || current == VPN_UI_RECONNECTING) {
+			RGBA fill = pressed ? RGBA(38, 42, 50, 255) : (hovered ? RGBA(60, 66, 78, 255) : RGBA(48, 53, 63, 255));
+			surface.setFill(fill);
+			surface.setBorder(RGBA(82, 90, 105, 255), 1.0);
+			label.setTextColor(RGBA(242, 244, 248, 255));
+		} else if (current == VPN_UI_DISCONNECTING) {
+			surface.setFill(RGBA(38, 42, 50, 255));
+			surface.setBorder(RGBA(56, 61, 72, 255), 1.0);
+			label.setTextColor(RGBA(130, 138, 152, 255));
+		} else {
+			RGBA fill = pressed ? RGBA(0, 108, 224, 255) : (hovered ? RGBA(34, 146, 255, 255) : RGBA(10, 132, 255, 255));
+			surface.setFill(fill);
+			surface.setBorder(RGBA(90, 176, 255, 115), 1.0);
+			label.setTextColor(RGBA(255, 255, 255, 255));
+		}
+	}
+
+	class @ui void styleTogglePill(IPanel surface, ILabel label, IButton button, bool on, bool accentGreen = true) {
+		string text = on ? "ON" : "OFF";
+		label.setText(text);
+		button.setTitle(text);
+		if (on) {
+			if (accentGreen) {
+				surface.setFill(RGBA(52, 199, 89, 255));
+				surface.setBorder(RGBA(98, 224, 130, 255), 1.0);
+				label.setTextColor(RGBA(14, 24, 18, 255));
+			} else {
+				surface.setFill(RGBA(10, 132, 255, 255));
+				surface.setBorder(RGBA(90, 176, 255, 160), 1.0);
+				label.setTextColor(RGBA(255, 255, 255, 255));
+			}
+		} else {
+			surface.setFill(RGBA(58, 63, 75, 255));
+			surface.setBorder(RGBA(86, 93, 108, 255), 1.0);
+			label.setTextColor(RGBA(220, 224, 234, 255));
+		}
+	}
+
+	class @ui void styleChange(IPanel surface, ILabel label, IButton button, bool enabled, bool hovered, bool pressed) {
+		if (!enabled) {
+			surface.setFill(RGBA(36, 39, 46, 255));
+			surface.setBorder(RGBA(50, 54, 64, 255), 1.0);
+			label.setTextColor(RGBA(104, 111, 124, 255));
+			button.setCursor(VIEW_CURSOR_DEFAULT);
+		} else if (pressed) {
+			surface.setFill(RGBA(44, 48, 56, 255));
+			surface.setBorder(RGBA(76, 82, 95, 255), 1.0);
+			label.setTextColor(RGBA(216, 222, 234, 255));
+			button.setCursor(VIEW_CURSOR_POINTER);
+		} else if (hovered) {
+			surface.setFill(RGBA(68, 74, 86, 255));
+			surface.setBorder(RGBA(112, 120, 138, 255), 1.0);
+			label.setTextColor(RGBA(255, 255, 255, 255));
+			button.setCursor(VIEW_CURSOR_POINTER);
+		} else {
+			surface.setFill(RGBA(54, 59, 69, 255));
+			surface.setBorder(RGBA(88, 95, 110, 255), 1.0);
+			label.setTextColor(RGBA(236, 240, 248, 255));
+			button.setCursor(VIEW_CURSOR_POINTER);
+		}
+	}
+
+	class @ui void stylePicker(IPanel surface, IButton button, bool enabled, bool open, bool hovered, bool pressed) {
+		if (!enabled) {
+			surface.setFill(RGBA(36, 39, 46, 255));
+			surface.setBorder(RGBA(50, 54, 64, 255), 1.0);
+			button.setCursor(VIEW_CURSOR_DEFAULT);
+		} else if (open || pressed) {
+			surface.setFill(RGBA(72, 80, 96, 255));
+			surface.setBorder(RGBA(120, 132, 154, 255), 1.0);
+			button.setCursor(VIEW_CURSOR_POINTER);
+		} else if (hovered) {
+			surface.setFill(RGBA(68, 74, 86, 255));
+			surface.setBorder(RGBA(112, 120, 138, 255), 1.0);
+			button.setCursor(VIEW_CURSOR_POINTER);
+		} else {
+			surface.setFill(RGBA(54, 59, 69, 255));
+			surface.setBorder(RGBA(88, 95, 110, 255), 1.0);
+			button.setCursor(VIEW_CURSOR_POINTER);
+		}
+	}
+
+	class @ui void styleSettings(IPanel surface, bool open, bool hovered, bool pressed) {
+		if (open || pressed) {
+			surface.setFill(RGBA(72, 80, 96, 255));
+			surface.setBorder(RGBA(120, 132, 154, 255), 1.0);
+		} else if (hovered) {
+			surface.setFill(RGBA(62, 68, 80, 255));
+			surface.setBorder(RGBA(104, 112, 128, 255), 1.0);
+		} else {
+			surface.setFill(RGBA(44, 48, 56, 255));
+			surface.setBorder(RGBA(68, 74, 86, 255), 1.0);
+		}
+	}
+}
