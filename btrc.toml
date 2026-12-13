@@ -1,12 +1,48 @@
 manifest-version = 1
 
 # The tests import btrc's testkit (Check, Lab, ...) as a package. It is not in this repository:
-# `btrc-build testkit` links it at tests/testkit from the btrc input, and a Nix build places it there.
+# `btrc-build task testkit` links it at tests/testkit from the btrc input, and a Nix build places it there.
 [package]
 name = "testkit_consumer"
 
 [dependencies]
 testkit = { path = "tests/testkit" }
+
+[workspace]
+members = ["src", "tests"]
+build_dir = "build"
+
+[defaults]
+strict_imports = true
+module_units = false
+jobs = "auto"
+target = "host"
+release = false
+
+[bin.btrvpn]
+entry = "src/Main.btrc"
+
+[bin.btrvpn-tray]
+entry = "src/TrayMain.btrc"
+
+[bin.btrvpn-killswitch]
+entry = "src/KillSwitchMain.btrc"
+
+[tests.unit]
+glob = "tests/UnitTests.btrc"
+timeout_seconds = 120
+
+[tests.qa]
+glob = "tests/VpnQA.btrc"
+env = { BTRC_GUI_BACKGROUND = "1", BTRC_UI_WATCHDOG_FAIL = "1", BTRC_UI_WATCHDOG_BUDGET_MS = "25.0" }
+timeout_seconds = 120
+
+[checks]
+format = true
+pure_btrc = true
+pure_roots = ["src", "tests"]
+max_class_loc = 2000
+warn_class_loc = 500
 
 [task.testkit]
 description = "Link btrc's testkit at tests/testkit from the btrc this flake's lock names"

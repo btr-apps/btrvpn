@@ -180,7 +180,7 @@ class ShieldIcons {
 		return false;
 	}
 
-	// 4x4 supersampled shield-with-keyhole matching assets/icon.svg.
+	// 4x4 supersampled shield-with-keyhole matching resources/icon.svg.
 	class Image rasterizeShield(int size, RGBA topColor, RGBA bottomColor, bool cutoutKeyhole) {
 		Image image = Image(size, size);
 		image.fill(RGBA(0, 0, 0, 0));

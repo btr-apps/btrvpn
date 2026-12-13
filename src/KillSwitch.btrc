@@ -343,9 +343,9 @@ class KillSwitchPresentation {
 }
 
 interface IKillSwitch {
-	KillSwitchStatus status();
-	KillSwitchStatus enable(KillSwitchRuleSpec spec);
-	KillSwitchStatus disable();
+	@blocking(io) KillSwitchStatus status();
+	@blocking(io) KillSwitchStatus enable(KillSwitchRuleSpec spec);
+	@blocking(io) KillSwitchStatus disable();
 }
 
 // Real OS firewall Kill Switch provider:
@@ -546,7 +546,7 @@ class SystemKillSwitch implements IKillSwitch {
 		return KillSwitchStatus.failed(backend, true, err.isEmpty() ? f"Kill Switch helper status failed (exit {res.code})" : err);
 	}
 
-	public KillSwitchStatus status() {
+	public @blocking(io) KillSwitchStatus status() {
 		if (Platform.isLinux()) {
 			string? helper = SystemKillSwitch.resolveLinuxHelper();
 			if (helper != null) {
@@ -569,7 +569,7 @@ class SystemKillSwitch implements IKillSwitch {
 		return KillSwitchStatus.helperRequired("unsupported", "OS firewall Kill Switch is unsupported on this platform.");
 	}
 
-	public KillSwitchStatus enable(KillSwitchRuleSpec spec) {
+	public @blocking(io) KillSwitchStatus enable(KillSwitchRuleSpec spec) {
 		spec.validate();
 		if (Platform.isLinux()) {
 			string? helper = SystemKillSwitch.resolveLinuxHelper();
@@ -614,7 +614,7 @@ class SystemKillSwitch implements IKillSwitch {
 		throw "OS firewall Kill Switch is unsupported on this platform.";
 	}
 
-	public KillSwitchStatus disable() {
+	public @blocking(io) KillSwitchStatus disable() {
 		if (Platform.isLinux()) {
 			string? helper = SystemKillSwitch.resolveLinuxHelper();
 			if (helper != null) {

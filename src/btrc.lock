@@ -1,0 +1,1 @@
+{"manifest-hash":"3494090a805d401030afe86971da07b063c47ec398676a59112963bbbabc70fd","packages":[{"dependencies":{},"manifest-hash":"6879fd756026f879edf136532ccdd1e3121aa3be302b72bc2408ce936e7826e2","name":"btrvpn","source":{"path":"."}}],"root":"btrvpn","schema":3}

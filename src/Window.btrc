@@ -482,6 +482,621 @@ class VpnDismissErrorPointerHandler implements IViewPointerHandler {
 	public @ui bool pointer(AppPointerEvent event) { return self.window.onDismissErrorPointer(event); }
 }
 
+// Reusable anchored Server Picker popover with pre-allocated profile rows (zero per-open allocation).
+class VpnServerPickerPopover {
+	private Popover popover;
+	private IPanel content;
+	private ILabel titleLabel;
+	private ILabel emptyLabel;
+	private Vector<IPanel> rowSurfaces = [];
+	private Vector<IImageView> rowChecks = [];
+	private Vector<ILabel> rowLabels = [];
+	private Vector<IButton> rowButtons = [];
+	private IPanel divider;
+	private IPanel browseSurface;
+	private IImageView browseIcon;
+	private ILabel browseLabel;
+	private IButton browseButton;
+
+	public VpnServerPickerPopover(CallbackScope actions, ShieldIcons icons) {
+		self.popover = Popover(actions, 248.0, 212.0);
+		self.popover.setStyle(RGBA(36, 39, 46, 255), RGBA(76, 82, 95, 255), 10.0);
+		self.content = GUI.createPanel(RGBA(36, 39, 46, 255), 0.0);
+		self.content.setDarkAppearance(true);
+		self.titleLabel = GUI.createLabel("Server Profiles");
+		self.titleLabel.setFont(12.5, true);
+		self.titleLabel.setTextColor(RGBA(242, 244, 248, 255));
+		self.emptyLabel = GUI.createLabel("No saved profiles yet");
+		self.emptyLabel.setFont(11.5, false);
+		self.emptyLabel.setTextColor(RGBA(155, 163, 178, 255));
+		self.content.attach(self.titleLabel);
+		self.content.attach(self.emptyLabel);
+
+		for (int i = 0; i < 5; i++) {
+			var rowSurface = GUI.createPanel(RGBA(46, 50, 59, 255), 6.0);
+			var rowCheck = GUI.createImageView();
+			rowCheck.setImage(icons.checkActive);
+			rowCheck.setVisible(false);
+			var rowLabel = GUI.createLabel("");
+			rowLabel.setFont(12.0, false);
+			rowLabel.setTextColor(RGBA(236, 240, 248, 255));
+			rowLabel.setWrapping(false);
+			rowSurface.attach(rowCheck);
+			rowSurface.attach(rowLabel);
+			var rowButton = GUI.createButton("");
+			rowButton.setRole(BUTTON_ROLE_DEFAULT);
+			rowButton.setBordered(false);
+			rowButton.setTransparent(true);
+			rowButton.setCursor(VIEW_CURSOR_POINTER);
+			rowButton.setAccessibilityLabel(f"Select server profile {i + 1}");
+			self.content.attach(rowSurface);
+			self.content.attach(rowButton);
+			self.rowSurfaces.push(rowSurface);
+			self.rowChecks.push(rowCheck);
+			self.rowLabels.push(rowLabel);
+			self.rowButtons.push(rowButton);
+		}
+
+		self.divider = GUI.createPanel(RGBA(58, 63, 74, 255), 0.0);
+		self.browseSurface = GUI.createPanel(RGBA(48, 53, 63, 255), 6.0);
+		self.browseSurface.setBorder(RGBA(78, 85, 99, 255), 1.0);
+		self.browseIcon = GUI.createImageView();
+		self.browseIcon.setImage(icons.folderEnabled);
+		self.browseLabel = GUI.createLabel("Choose .conf File…");
+		self.browseLabel.setFont(12.0, false);
+		self.browseLabel.setTextColor(RGBA(236, 240, 248, 255));
+		self.browseSurface.attach(self.browseIcon);
+		self.browseSurface.attach(self.browseLabel);
+		self.browseButton = GUI.createButton("Choose .conf File…");
+		self.browseButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.browseButton.setBordered(false);
+		self.browseButton.setTransparent(true);
+		self.browseButton.setCursor(VIEW_CURSOR_POINTER);
+		self.browseButton.setToolTip("Browse for another WireGuard configuration file");
+		self.browseButton.setAccessibilityLabel("Choose WireGuard file");
+		self.content.attach(self.divider);
+		self.content.attach(self.browseSurface);
+		self.content.attach(self.browseButton);
+		self.popover.setContent(self.content, 10.0);
+	}
+
+	public void bindHandlers(VpnWindow window, CallbackScope actions) {
+		for (int i = 0; i < self.rowButtons.length; i++) {
+			self.rowButtons.get(i).onAction(VpnSelectServerRowAction(window, i), actions);
+		}
+		self.browseButton.onAction(VpnPickerBrowseAction(window), actions);
+		self.popover.onDismissed(VpnPopoverDismissedHandler(window), actions);
+	}
+
+	public IView overlay() { return self.popover.overlay(); }
+
+	public bool isVisible() { return self.popover.isVisible(); }
+
+	public @ui void dismiss() { self.popover.dismiss(); }
+
+	public @ui void setHostSize(double width, double height) { self.popover.setHostSize(width, height); }
+
+	public @ui bool handleKey(AppKeyboardEvent event) { return self.popover.handleKey(event); }
+
+	public @ui void updateIcons(ShieldIcons icons) {
+		for rowCheck in self.rowChecks {
+			rowCheck.setImage(icons.checkActive);
+		}
+	}
+
+	public @ui void showAt(double x, double y, double w, double h, int recentCount) {
+		self.popover.showAt(x, y, w, h, POPOVER_BOTTOM, 6.0);
+		self.layout(recentCount);
+	}
+
+	public @ui void sync(Vector<string> recentFiles, string activeFile, VpnUiPhase current, ShieldIcons icons) {
+		int count = recentFiles.length < 5 ? recentFiles.length : 5;
+		self.emptyLabel.setVisible(count == 0);
+		bool canBrowse = current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED;
+		self.browseButton.setEnabled(canBrowse);
+		if (canBrowse) {
+			self.browseSurface.setFill(RGBA(48, 53, 63, 255));
+			self.browseSurface.setBorder(RGBA(78, 85, 99, 255), 1.0);
+			self.browseIcon.setImage(icons.folderEnabled);
+			self.browseLabel.setTextColor(RGBA(236, 240, 248, 255));
+			self.browseButton.setCursor(VIEW_CURSOR_POINTER);
+			self.browseButton.setToolTip(f"Browse for another WireGuard configuration file ({VpnWindow.shortcutText("O")})");
+		} else {
+			self.browseSurface.setFill(RGBA(38, 41, 48, 255));
+			self.browseSurface.setBorder(RGBA(54, 58, 68, 255), 1.0);
+			self.browseIcon.setImage(icons.folderDisabled);
+			self.browseLabel.setTextColor(RGBA(104, 111, 124, 255));
+			self.browseButton.setCursor(VIEW_CURSOR_DEFAULT);
+			self.browseButton.setToolTip("Disconnect before importing a new .conf file");
+		}
+		for (int i = 0; i < 5; i++) {
+			bool show = i < count;
+			var rowSurface = self.rowSurfaces.get(i);
+			var rowCheck = self.rowChecks.get(i);
+			var rowLabel = self.rowLabels.get(i);
+			var rowButton = self.rowButtons.get(i);
+			rowSurface.setVisible(show);
+			rowButton.setVisible(show);
+			if (show) {
+				string path = recentFiles.get(i);
+				string title = VpnWindow.recentMenuTitleFor(recentFiles, path, count);
+				bool isActive = !activeFile.isEmpty() && path == activeFile;
+				rowLabel.setText(title);
+				rowCheck.setVisible(isActive);
+				rowButton.setTitle(title);
+				rowButton.setToolTip(path);
+				if (isActive) {
+					rowSurface.setFill(RGBA(52, 199, 89, 28));
+					rowSurface.setBorder(RGBA(52, 199, 89, 96), 1.0);
+				} else {
+					rowSurface.setFill(RGBA(46, 50, 59, 255));
+					rowSurface.setBorder(RGBA(64, 70, 82, 255), 1.0);
+				}
+			}
+		}
+	}
+
+	public @ui void layout(int recentCount) {
+		double innerW = self.popover.cardWidth() - 20.0;
+		double innerH = self.popover.cardHeight() - 20.0;
+		self.titleLabel.arrange(2.0, 0.0, innerW - 4.0, 18.0);
+		int count = recentCount < 5 ? recentCount : 5;
+		if (count == 0) {
+			self.emptyLabel.arrange(2.0, 26.0, innerW - 4.0, 18.0);
+		}
+		double rowY = 24.0;
+		double rowH = 24.0;
+		for (int i = 0; i < count; i++) {
+			var rowSurface = self.rowSurfaces.get(i);
+			var rowCheck = self.rowChecks.get(i);
+			var rowLabel = self.rowLabels.get(i);
+			var rowButton = self.rowButtons.get(i);
+			rowSurface.arrange(0.0, rowY, innerW, rowH);
+			rowCheck.arrange(7.0, 6.0, 12.0, 12.0);
+			rowLabel.arrange(24.0, 3.0, innerW - 30.0, 18.0);
+			rowButton.arrange(0.0, rowY, innerW, rowH);
+			rowY = rowY + rowH + 4.0;
+		}
+		double browseH = 26.0;
+		double browseY = innerH - browseH;
+		double divY = browseY - 7.0;
+		self.divider.arrange(0.0, divY, innerW, 1.0);
+		self.browseSurface.arrange(0.0, browseY, innerW, browseH);
+		self.browseIcon.arrange(8.0, 6.0, 13.0, 13.0);
+		self.browseLabel.arrange(26.0, 4.0, innerW - 32.0, 18.0);
+		self.browseButton.arrange(0.0, browseY, innerW, browseH);
+	}
+}
+
+// Anchored Settings popover exposing the verified Kill Switch toggle, Clear Recent, and Done actions.
+class VpnSettingsPopover {
+	private Popover popover;
+	private IPanel content;
+	private ILabel titleLabel;
+	private IImageView killSwitchRowIcon;
+	private ILabel killSwitchRowTitle;
+	private ILabel killSwitchRowSubtitle;
+	private IPanel killSwitchToggleSurface;
+	private ILabel killSwitchToggleLabel;
+	private IButton killSwitchToggleButton;
+	private IPanel divider;
+	private IPanel clearRecentSurface;
+	private ILabel clearRecentLabel;
+	private IButton clearRecentButton;
+	private IPanel closeSurface;
+	private ILabel closeLabel;
+	private IButton closeButton;
+	private int killSwitchRowIconMode = -1;
+
+	public VpnSettingsPopover(CallbackScope actions, ShieldIcons icons) {
+		self.popover = Popover(actions, 292.0, 166.0);
+		self.popover.setStyle(RGBA(36, 39, 46, 255), RGBA(76, 82, 95, 255), 10.0);
+		self.content = GUI.createPanel(RGBA(36, 39, 46, 255), 0.0);
+		self.content.setDarkAppearance(true);
+		self.titleLabel = GUI.createLabel("Settings");
+		self.titleLabel.setFont(12.5, true);
+		self.titleLabel.setTextColor(RGBA(242, 244, 248, 255));
+		self.killSwitchRowIcon = GUI.createImageView();
+		self.killSwitchRowIcon.setImage(icons.lockDisabled);
+		self.killSwitchRowTitle = GUI.createLabel("Kill Switch");
+		self.killSwitchRowTitle.setFont(12.5, true);
+		self.killSwitchRowTitle.setTextColor(RGBA(242, 244, 248, 255));
+		self.killSwitchRowSubtitle = GUI.createLabel("Block traffic if tunnel drops");
+		self.killSwitchRowSubtitle.setFont(11.0, false);
+		self.killSwitchRowSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+
+		self.killSwitchToggleSurface = GUI.createPanel(RGBA(58, 63, 75, 255), 12.0);
+		self.killSwitchToggleSurface.setBorder(RGBA(86, 93, 108, 255), 1.0);
+		self.killSwitchToggleLabel = GUI.createLabel("OFF");
+		self.killSwitchToggleLabel.setFont(11.0, true);
+		self.killSwitchToggleLabel.setAlignment(TEXT_ALIGN_CENTER);
+		self.killSwitchToggleLabel.setTextColor(RGBA(220, 224, 234, 255));
+		self.killSwitchToggleSurface.attach(self.killSwitchToggleLabel);
+
+		self.killSwitchToggleButton = GUI.createButton("OFF");
+		self.killSwitchToggleButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.killSwitchToggleButton.setBordered(false);
+		self.killSwitchToggleButton.setTransparent(true);
+		self.killSwitchToggleButton.setCursor(VIEW_CURSOR_POINTER);
+		self.killSwitchToggleButton.setToolTip("Toggle VPN Kill Switch");
+		self.killSwitchToggleButton.setAccessibilityLabel("Toggle Kill Switch");
+
+		self.divider = GUI.createPanel(RGBA(58, 63, 74, 255), 0.0);
+		self.clearRecentSurface = GUI.createPanel(RGBA(48, 53, 63, 255), 6.0);
+		self.clearRecentSurface.setBorder(RGBA(78, 85, 99, 255), 1.0);
+		self.clearRecentLabel = GUI.createLabel("Clear Recent");
+		self.clearRecentLabel.setFont(11.5, false);
+		self.clearRecentLabel.setAlignment(TEXT_ALIGN_CENTER);
+		self.clearRecentLabel.setTextColor(RGBA(220, 224, 234, 255));
+		self.clearRecentSurface.attach(self.clearRecentLabel);
+		self.clearRecentButton = GUI.createButton("Clear Recent");
+		self.clearRecentButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.clearRecentButton.setBordered(false);
+		self.clearRecentButton.setTransparent(true);
+		self.clearRecentButton.setCursor(VIEW_CURSOR_POINTER);
+		self.clearRecentButton.setToolTip("Clear saved recent profile history");
+		self.clearRecentButton.setAccessibilityLabel("Clear recent profiles");
+
+		self.closeSurface = GUI.createPanel(RGBA(10, 132, 255, 255), 6.0);
+		self.closeSurface.setBorder(RGBA(74, 168, 255, 110), 1.0);
+		self.closeLabel = GUI.createLabel("Done");
+		self.closeLabel.setFont(11.5, true);
+		self.closeLabel.setAlignment(TEXT_ALIGN_CENTER);
+		self.closeLabel.setTextColor(RGBA(255, 255, 255, 255));
+		self.closeSurface.attach(self.closeLabel);
+		self.closeButton = GUI.createButton("Done");
+		self.closeButton.setRole(BUTTON_ROLE_PRIMARY);
+		self.closeButton.setBordered(false);
+		self.closeButton.setTransparent(true);
+		self.closeButton.setCursor(VIEW_CURSOR_POINTER);
+		self.closeButton.setToolTip("Close settings (Esc)");
+		self.closeButton.setAccessibilityLabel("Close settings");
+
+		self.content.attach(self.titleLabel);
+		self.content.attach(self.killSwitchRowIcon);
+		self.content.attach(self.killSwitchRowTitle);
+		self.content.attach(self.killSwitchRowSubtitle);
+		self.content.attach(self.killSwitchToggleSurface);
+		self.content.attach(self.killSwitchToggleButton);
+		self.content.attach(self.divider);
+		self.content.attach(self.clearRecentSurface);
+		self.content.attach(self.clearRecentButton);
+		self.content.attach(self.closeSurface);
+		self.content.attach(self.closeButton);
+		self.popover.setContent(self.content, 12.0);
+	}
+
+	public void bindHandlers(VpnWindow window, CallbackScope actions) {
+		self.killSwitchToggleButton.onAction(VpnKillSwitchToggleAction(window), actions);
+		self.clearRecentButton.onAction(VpnClearRecentAction(window), actions);
+		self.closeButton.onAction(VpnCloseSettingsAction(window), actions);
+		self.popover.onDismissed(VpnPopoverDismissedHandler(window), actions);
+	}
+
+	public IView overlay() { return self.popover.overlay(); }
+
+	public bool isVisible() { return self.popover.isVisible(); }
+
+	public @ui void dismiss() { self.popover.dismiss(); }
+
+	public @ui void setHostSize(double width, double height) { self.popover.setHostSize(width, height); }
+
+	public @ui bool handleKey(AppKeyboardEvent event) { return self.popover.handleKey(event); }
+
+	public @ui void invalidateIcons() { self.killSwitchRowIconMode = -1; }
+
+	public string killSwitchSubtitleText() { return self.killSwitchRowSubtitle.text(); }
+
+	public string killSwitchToggleText() { return self.killSwitchToggleLabel.text(); }
+
+	public @ui void showAt(double x, double y, double w, double h) {
+		self.popover.showAt(x, y, w, h, POPOVER_BOTTOM, 6.0);
+		self.layout();
+	}
+
+	public @ui void sync(KillSwitchStatus status, bool desired, bool recentEmpty, VpnUiPhase current, ShieldIcons icons) {
+		KillSwitchPresentation pres = KillSwitchPresentation.fromStatus(status, desired);
+		bool armed = pres.showArmedBadge;
+		bool warn = !armed && (pres.showWarningBadge || status.needsHelper());
+		int desiredIconMode = armed ? 1 : (warn ? 2 : 0);
+		if (self.killSwitchRowIconMode != desiredIconMode) {
+			self.killSwitchRowIcon.setImage(armed ? icons.lockEnabled : (warn ? icons.lockWarning : icons.lockDisabled));
+			self.killSwitchRowIconMode = desiredIconMode;
+		}
+		self.killSwitchRowSubtitle.setText(pres.settingsSubtitle);
+		self.killSwitchToggleLabel.setText(pres.toggleText);
+		self.killSwitchToggleButton.setTitle(pres.toggleText);
+		if (armed) {
+			self.killSwitchRowSubtitle.setTextColor(RGBA(116, 224, 142, 255));
+			self.killSwitchToggleSurface.setFill(RGBA(52, 199, 89, 255));
+			self.killSwitchToggleSurface.setBorder(RGBA(98, 224, 130, 255), 1.0);
+			self.killSwitchToggleLabel.setTextColor(RGBA(14, 24, 18, 255));
+			self.killSwitchToggleButton.setToolTip("Disable OS firewall Kill Switch");
+		} else if (warn) {
+			self.killSwitchRowSubtitle.setTextColor(RGBA(245, 166, 35, 255));
+			self.killSwitchToggleSurface.setFill(RGBA(245, 166, 35, 34));
+			self.killSwitchToggleSurface.setBorder(RGBA(245, 166, 35, 145), 1.0);
+			self.killSwitchToggleLabel.setTextColor(RGBA(255, 206, 98, 255));
+			string detailTip = !status.detail.isEmpty() ? status.detail : "Kill Switch requires privileged OS firewall helper";
+			self.killSwitchToggleButton.setToolTip(detailTip);
+		} else {
+			self.killSwitchRowSubtitle.setTextColor(RGBA(155, 163, 178, 255));
+			self.killSwitchToggleSurface.setFill(RGBA(58, 63, 75, 255));
+			self.killSwitchToggleSurface.setBorder(RGBA(86, 93, 108, 255), 1.0);
+			self.killSwitchToggleLabel.setTextColor(RGBA(220, 224, 234, 255));
+			self.killSwitchToggleButton.setToolTip("Enable OS firewall Kill Switch");
+		}
+		bool canClear = !recentEmpty && current != VPN_UI_CONNECTING && current != VPN_UI_RECONNECTING && current != VPN_UI_DISCONNECTING;
+		self.clearRecentButton.setEnabled(canClear);
+		if (canClear) {
+			self.clearRecentSurface.setFill(RGBA(48, 53, 63, 255));
+			self.clearRecentSurface.setBorder(RGBA(78, 85, 99, 255), 1.0);
+			self.clearRecentLabel.setTextColor(RGBA(220, 224, 234, 255));
+			self.clearRecentButton.setCursor(VIEW_CURSOR_POINTER);
+		} else {
+			self.clearRecentSurface.setFill(RGBA(38, 41, 48, 255));
+			self.clearRecentSurface.setBorder(RGBA(54, 58, 68, 255), 1.0);
+			self.clearRecentLabel.setTextColor(RGBA(104, 111, 124, 255));
+			self.clearRecentButton.setCursor(VIEW_CURSOR_DEFAULT);
+		}
+	}
+
+	public @ui void layout() {
+		double innerW = self.popover.cardWidth() - 24.0;
+		double innerH = self.popover.cardHeight() - 24.0;
+		self.titleLabel.arrange(0.0, 0.0, innerW, 18.0);
+		double rowY = 28.0;
+		self.killSwitchRowIcon.arrange(0.0, rowY + 6.0, 16.0, 16.0);
+		double toggleW = 48.0;
+		double toggleH = 24.0;
+		double toggleX = innerW - toggleW;
+		double textX = 24.0;
+		double textW = toggleX - textX - 8.0;
+		self.killSwitchRowTitle.arrange(textX, rowY, textW, 18.0);
+		self.killSwitchRowSubtitle.arrange(textX, rowY + 18.0, textW, 16.0);
+		self.killSwitchToggleSurface.arrange(toggleX, rowY + 4.0, toggleW, toggleH);
+		self.killSwitchToggleLabel.arrange(2.0, 3.0, toggleW - 4.0, 16.0);
+		self.killSwitchToggleButton.arrange(toggleX, rowY + 4.0, toggleW, toggleH);
+
+		double footerH = 26.0;
+		double footerY = innerH - footerH;
+		double divY = footerY - 12.0;
+		self.divider.arrange(0.0, divY, innerW, 1.0);
+		double doneW = 68.0;
+		double clearW = innerW - doneW - 8.0;
+		self.clearRecentSurface.arrange(0.0, footerY, clearW, footerH);
+		self.clearRecentLabel.arrange(4.0, 4.0, clearW - 8.0, 18.0);
+		self.clearRecentButton.arrange(0.0, footerY, clearW, footerH);
+		self.closeSurface.arrange(innerW - doneW, footerY, doneW, footerH);
+		self.closeLabel.arrange(4.0, 4.0, doneW - 8.0, 18.0);
+		self.closeButton.arrange(innerW - doneW, footerY, doneW, footerH);
+	}
+}
+
+// Non-destructive error banner with copy-to-clipboard and dismiss buttons.
+class VpnErrorBanner {
+	private IPanel panel;
+	private ILabel headlineLabel;
+	private ILabel causeLabel;
+	private IPanel copyButtonSurface;
+	private ILabel copyButtonLabel;
+	private IButton copyErrorButton;
+	private IPanel dismissButtonSurface;
+	private IImageView dismissButtonIcon;
+	private IButton dismissErrorButton;
+	private bool copyHovered = false;
+	private bool copyPressed = false;
+	private bool dismissHovered = false;
+	private bool dismissPressed = false;
+	private bool dismissIconHoveredRendered = false;
+	private bool dismissIconInitialized = false;
+
+	public VpnErrorBanner(ShieldIcons icons) {
+		self.panel = GUI.createPanel(RGBA(255, 69, 58, 30), 8.0);
+		self.panel.setBorder(RGBA(255, 69, 58, 128), 1.0);
+		self.panel.setVisible(false);
+
+		self.headlineLabel = GUI.createLabel("Connection failed");
+		self.headlineLabel.setFont(12.0, true);
+		self.headlineLabel.setTextColor(RGBA(255, 105, 97, 255));
+		self.causeLabel = GUI.createLabel("");
+		self.causeLabel.setFont(11.5, false);
+		self.causeLabel.setTextColor(RGBA(255, 163, 158, 255));
+		self.causeLabel.setWrapping(true);
+
+		self.copyButtonSurface = GUI.createPanel(RGBA(255, 255, 255, 24), 6.0);
+		self.copyButtonSurface.setBorder(RGBA(255, 170, 164, 86), 1.0);
+		self.copyButtonLabel = GUI.createLabel("Copy");
+		self.copyButtonLabel.setFont(12.0, false);
+		self.copyButtonLabel.setAlignment(TEXT_ALIGN_CENTER);
+		self.copyButtonLabel.setTextColor(RGBA(255, 232, 230, 255));
+		self.copyButtonLabel.setWrapping(false);
+		self.copyButtonSurface.attach(self.copyButtonLabel);
+
+		self.copyErrorButton = GUI.createButton("Copy");
+		self.copyErrorButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.copyErrorButton.setFont(12.0);
+		self.copyErrorButton.setCentered(true);
+		self.copyErrorButton.setBordered(false);
+		self.copyErrorButton.setTransparent(true);
+		self.copyErrorButton.setCursor(VIEW_CURSOR_POINTER);
+		self.copyErrorButton.setToolTip("Copy error details to clipboard");
+		self.copyErrorButton.setAccessibilityLabel("Copy error details");
+
+		self.dismissButtonSurface = GUI.createPanel(RGBA(255, 255, 255, 24), 6.0);
+		self.dismissButtonSurface.setBorder(RGBA(255, 170, 164, 86), 1.0);
+		self.dismissButtonIcon = GUI.createImageView();
+		self.dismissButtonIcon.setImage(icons.xmarkNormal);
+		self.dismissButtonSurface.attach(self.dismissButtonIcon);
+
+		self.dismissErrorButton = GUI.createButton("");
+		self.dismissErrorButton.setRole(BUTTON_ROLE_DEFAULT);
+		self.dismissErrorButton.setFont(12.0);
+		self.dismissErrorButton.setBordered(false);
+		self.dismissErrorButton.setTransparent(true);
+		self.dismissErrorButton.setCursor(VIEW_CURSOR_POINTER);
+		self.dismissErrorButton.setToolTip("Dismiss error (Esc)");
+		self.dismissErrorButton.setAccessibilityLabel("Dismiss error");
+
+		self.panel.attach(self.headlineLabel);
+		self.panel.attach(self.causeLabel);
+		self.panel.attach(self.copyButtonSurface);
+		self.panel.attach(self.copyErrorButton);
+		self.panel.attach(self.dismissButtonSurface);
+		self.panel.attach(self.dismissErrorButton);
+	}
+
+	public void bindHandlers(VpnWindow window, CallbackScope actions) {
+		self.copyErrorButton.onAction(VpnCopyErrorAction(window), actions);
+		self.copyErrorButton.onPointer(VpnCopyErrorPointerHandler(window), actions);
+		self.dismissErrorButton.onAction(VpnDismissErrorAction(window), actions);
+		self.dismissErrorButton.onPointer(VpnDismissErrorPointerHandler(window), actions);
+	}
+
+	public IView view() { return self.panel; }
+
+	public bool isVisible() { return self.panel.isVisible(); }
+
+	public @ui void invalidateIcons() { self.dismissIconInitialized = false; }
+
+	public @ui void resetInteractionState() {
+		self.copyHovered = false;
+		self.copyPressed = false;
+		self.dismissHovered = false;
+		self.dismissPressed = false;
+		self.copyErrorButton.setTitle("Copy");
+		self.copyButtonLabel.setText("Copy");
+	}
+
+	public @ui void setCopyTitle(string title) {
+		self.copyErrorButton.setTitle(title);
+		self.copyButtonLabel.setText(title);
+		self.styleCopySurface();
+	}
+
+	public @ui bool onCopyPointer(AppPointerEvent event) {
+		if (event.action == APP_POINTER_ENTERED) { self.copyHovered = true; self.styleCopySurface(); }
+		else if (event.action == APP_POINTER_EXITED) { self.copyHovered = false; self.copyPressed = false; self.styleCopySurface(); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.copyPressed = true; self.styleCopySurface(); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.copyPressed = false; self.styleCopySurface(); }
+		return false;
+	}
+
+	public @ui bool onDismissPointer(AppPointerEvent event, ShieldIcons icons) {
+		if (event.action == APP_POINTER_ENTERED) { self.dismissHovered = true; self.styleDismissSurface(icons); }
+		else if (event.action == APP_POINTER_EXITED) { self.dismissHovered = false; self.dismissPressed = false; self.styleDismissSurface(icons); }
+		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.dismissPressed = true; self.styleDismissSurface(icons); }
+		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.dismissPressed = false; self.styleDismissSurface(icons); }
+		return false;
+	}
+
+	private @ui void styleCopySurface() {
+		if (self.copyPressed) {
+			self.copyButtonSurface.setFill(RGBA(255, 255, 255, 16));
+			self.copyButtonSurface.setBorder(RGBA(255, 154, 148, 68), 1.0);
+			self.copyButtonLabel.setTextColor(RGBA(242, 206, 204, 255));
+		} else if (self.copyHovered) {
+			self.copyButtonSurface.setFill(RGBA(255, 255, 255, 42));
+			self.copyButtonSurface.setBorder(RGBA(255, 194, 188, 120), 1.0);
+			self.copyButtonLabel.setTextColor(RGBA(255, 255, 255, 255));
+		} else {
+			self.copyButtonSurface.setFill(RGBA(255, 255, 255, 26));
+			self.copyButtonSurface.setBorder(RGBA(255, 170, 164, 92), 1.0);
+			self.copyButtonLabel.setTextColor(RGBA(255, 232, 230, 255));
+		}
+	}
+
+	private @ui void styleDismissSurface(ShieldIcons icons) {
+		if (self.dismissPressed) {
+			self.dismissButtonSurface.setFill(RGBA(255, 255, 255, 16));
+			self.dismissButtonSurface.setBorder(RGBA(255, 154, 148, 68), 1.0);
+		} else if (self.dismissHovered) {
+			self.dismissButtonSurface.setFill(RGBA(255, 255, 255, 42));
+			self.dismissButtonSurface.setBorder(RGBA(255, 194, 188, 120), 1.0);
+		} else {
+			self.dismissButtonSurface.setFill(RGBA(255, 255, 255, 26));
+			self.dismissButtonSurface.setBorder(RGBA(255, 170, 164, 92), 1.0);
+		}
+		if (!self.dismissIconInitialized || self.dismissIconHoveredRendered != self.dismissHovered) {
+			self.dismissButtonIcon.setImage(self.dismissHovered ? icons.xmarkHovered : icons.xmarkNormal);
+			self.dismissIconHoveredRendered = self.dismissHovered;
+			self.dismissIconInitialized = true;
+		}
+	}
+
+	public @ui void render(NormalizedError? err, bool copiedFeedback, ShieldIcons icons) {
+		self.panel.setVisible(err != null);
+		if (err != null) {
+			self.headlineLabel.setText(err.headline);
+			self.causeLabel.setText(err.cause);
+			string copyTitle = copiedFeedback ? "Copied" : "Copy";
+			self.copyErrorButton.setTitle(copyTitle);
+			self.copyButtonLabel.setText(copyTitle);
+			self.styleCopySurface();
+			self.styleDismissSurface(icons);
+		}
+	}
+
+	public @ui double computeHeight(double width) {
+		double w = width < 320.0 ? 320.0 : width;
+		double contentW = w - 32.0;
+		double errUsableW = contentW - 2.0 - 30.0;
+		if (errUsableW < 120.0) { errUsableW = 120.0; }
+		self.causeLabel.arrange(15.0, 36.0, errUsableW, 60.0);
+		double measured = Math.ceil(self.causeLabel.fittingHeight());
+		int charsPerLine = (int)Math.floor(errUsableW / 6.1);
+		if (charsPerLine < 24) { charsPerLine = 24; }
+		int textLen = self.causeLabel.text().length;
+		int estLines = textLen > 0 ? ((textLen + charsPerLine - 1) / charsPerLine) : 1;
+		double estHeight = (double)estLines * 14.5;
+		double needed = measured > estHeight ? measured : estHeight;
+		double causeH = Math.ceil(needed) + 14.0;
+		if (causeH < 42.0) { causeH = 42.0; }
+		if (causeH > 96.0) { causeH = 96.0; }
+		// 2px panel borders + 8px top pad + 24px action row + 4px gap + causeH + 4px bottom pad
+		return 42.0 + causeH;
+	}
+
+	public @ui void layout(double margin, double errorY, double contentW, double errorH) {
+		self.panel.arrange(margin, errorY, contentW, errorH);
+		double errInnerW = contentW - 2.0;
+		double errInnerH = errorH - 2.0;
+		double errPadX = 15.0;
+		double errPadY = 8.0;
+		double errUsableW = errInnerW - errPadX * 2.0;
+
+		double btnH = 24.0;
+		double dismissW = 24.0;
+		double copyFitW = Math.ceil(self.copyButtonLabel.fittingWidth());
+		double copyW = copyFitW + 20.0;
+		if (copyW < 52.0) { copyW = 52.0; }
+		if (copyW > 72.0) { copyW = 72.0; }
+		double dismissX = errPadX + errUsableW - dismissW;
+		double copyX = dismissX - 6.0 - copyW;
+		double headlineW = copyX - errPadX - 8.0;
+		if (headlineW < 60.0) { headlineW = 60.0; }
+
+		self.headlineLabel.arrange(errPadX, errPadY + Math.floor((btnH - 18.0) * 0.5), headlineW, 18.0);
+
+		self.copyButtonSurface.arrange(copyX, errPadY, copyW, btnH);
+		double copyInnerW = copyW - 2.0;
+		double copyInnerH = btnH - 2.0;
+		self.copyButtonLabel.arrange(4.0, Math.floor((copyInnerH - 18.0) * 0.5), copyInnerW - 8.0, 18.0);
+		self.copyErrorButton.arrange(copyX, errPadY, copyW, btnH);
+
+		self.dismissButtonSurface.arrange(dismissX, errPadY, dismissW, btnH);
+		double dismissInnerW = dismissW - 2.0;
+		double dismissInnerH = btnH - 2.0;
+		self.dismissButtonIcon.arrange(Math.floor((dismissInnerW - 12.0) * 0.5), Math.floor((dismissInnerH - 12.0) * 0.5), 12.0, 12.0);
+		self.dismissErrorButton.arrange(dismissX, errPadY, dismissW, btnH);
+
+		double causeY = errPadY + btnH + 4.0;
+		double causeH = errInnerH - causeY - 4.0;
+		if (causeH < 40.0) { causeH = 40.0; }
+		self.causeLabel.arrange(errPadX, causeY, errUsableW, causeH);
+	}
+}
+
 // Focused dark-studio WireGuard utility window with native dark chrome, native amber
 // activity indicator, profile card, anchored Server Picker & Settings popovers,
 // Kill Switch toggle, non-destructive error banner, unified footer, and menu bar.
@@ -521,51 +1136,12 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private ILabel routingValueLabel;
 	private ILabel emptyTitleLabel;
 	private ILabel emptyBodyLabel;
-	private IPanel errorBanner;
-	private ILabel errorHeadlineLabel;
-	private ILabel errorCauseLabel;
-	private IPanel copyButtonSurface;
-	private ILabel copyButtonLabel;
-	private IButton copyErrorButton;
-	private IPanel dismissButtonSurface;
-	private IImageView dismissButtonIcon;
-	private IButton dismissErrorButton;
+	private VpnErrorBanner errorBannerView;
 	private IPanel primaryButtonSurface;
 	private ILabel primaryButtonLabel;
 	private IButton primaryButton;
-
-	// Server Picker Popover (reusable pre-allocated rows -> zero per-open allocation)
-	private Popover serverPickerPopover;
-	private IPanel serverPickerContent;
-	private ILabel serverPickerTitleLabel;
-	private ILabel serverPickerEmptyLabel;
-	private Vector<IPanel> serverRowSurfaces = [];
-	private Vector<IImageView> serverRowChecks = [];
-	private Vector<ILabel> serverRowLabels = [];
-	private Vector<IButton> serverRowButtons = [];
-	private IPanel serverPickerDivider;
-	private IPanel serverPickerBrowseSurface;
-	private IImageView serverPickerBrowseIcon;
-	private ILabel serverPickerBrowseLabel;
-	private IButton serverPickerBrowseButton;
-
-	// Settings Popover (Kill Switch + Clear Recent + Done)
-	private Popover settingsPopover;
-	private IPanel settingsContent;
-	private ILabel settingsTitleLabel;
-	private IImageView killSwitchRowIcon;
-	private ILabel killSwitchRowTitle;
-	private ILabel killSwitchRowSubtitle;
-	private IPanel killSwitchToggleSurface;
-	private ILabel killSwitchToggleLabel;
-	private IButton killSwitchToggleButton;
-	private IPanel settingsDivider;
-	private IPanel settingsClearRecentSurface;
-	private ILabel settingsClearRecentLabel;
-	private IButton settingsClearRecentButton;
-	private IPanel settingsCloseSurface;
-	private ILabel settingsCloseLabel;
-	private IButton settingsCloseButton;
+	private VpnServerPickerPopover serverPicker;
+	private VpnSettingsPopover settingsSheet;
 	private bool primaryHovered = false;
 	private bool primaryPressed = false;
 	private bool changeHovered = false;
@@ -581,13 +1157,6 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	private bool settingsIconHoveredRendered = false;
 	private bool settingsIconInitialized = false;
 	private int killSwitchHeroIconMode = -1;
-	private int killSwitchRowIconMode = -1;
-	private bool copyHovered = false;
-	private bool copyPressed = false;
-	private bool dismissHovered = false;
-	private bool dismissPressed = false;
-	private bool dismissIconHoveredRendered = false;
-	private bool dismissIconInitialized = false;
 	private ShieldIcons icons;
 	private ICallbackRegistration? menuBarReg = null;
 	private ICallbackRegistration? contextMenuReg = null;
@@ -790,60 +1359,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.profileCard.attach(self.emptyBodyLabel);
 
 		// Non-destructive error banner
-		self.errorBanner = GUI.createPanel(RGBA(255, 69, 58, 30), 8.0);
-		self.errorBanner.setBorder(RGBA(255, 69, 58, 128), 1.0);
-		self.errorBanner.setVisible(false);
-
-		self.errorHeadlineLabel = GUI.createLabel("Connection failed");
-		self.errorHeadlineLabel.setFont(12.0, true);
-		self.errorHeadlineLabel.setTextColor(RGBA(255, 105, 97, 255));
-		self.errorCauseLabel = GUI.createLabel("");
-		self.errorCauseLabel.setFont(11.5, false);
-		self.errorCauseLabel.setTextColor(RGBA(255, 163, 158, 255));
-		self.errorCauseLabel.setWrapping(true);
-
-		// Secondary button pill: Copy
-		self.copyButtonSurface = GUI.createPanel(RGBA(255, 255, 255, 24), 6.0);
-		self.copyButtonSurface.setBorder(RGBA(255, 170, 164, 86), 1.0);
-		self.copyButtonLabel = GUI.createLabel("Copy");
-		self.copyButtonLabel.setFont(12.0, false);
-		self.copyButtonLabel.setAlignment(TEXT_ALIGN_CENTER);
-		self.copyButtonLabel.setTextColor(RGBA(255, 232, 230, 255));
-		self.copyButtonLabel.setWrapping(false);
-		self.copyButtonSurface.attach(self.copyButtonLabel);
-
-		self.copyErrorButton = GUI.createButton("Copy");
-		self.copyErrorButton.setRole(BUTTON_ROLE_DEFAULT);
-		self.copyErrorButton.setFont(12.0);
-		self.copyErrorButton.setCentered(true);
-		self.copyErrorButton.setBordered(false);
-		self.copyErrorButton.setTransparent(true);
-		self.copyErrorButton.setCursor(VIEW_CURSOR_POINTER);
-		self.copyErrorButton.setToolTip("Copy error details to clipboard");
-		self.copyErrorButton.setAccessibilityLabel("Copy error details");
-
-		// Secondary button pill: Dismiss (24x24)
-		self.dismissButtonSurface = GUI.createPanel(RGBA(255, 255, 255, 24), 6.0);
-		self.dismissButtonSurface.setBorder(RGBA(255, 170, 164, 86), 1.0);
-		self.dismissButtonIcon = GUI.createImageView();
-		self.dismissButtonIcon.setImage(self.icons.xmarkNormal);
-		self.dismissButtonSurface.attach(self.dismissButtonIcon);
-
-		self.dismissErrorButton = GUI.createButton("");
-		self.dismissErrorButton.setRole(BUTTON_ROLE_DEFAULT);
-		self.dismissErrorButton.setFont(12.0);
-		self.dismissErrorButton.setBordered(false);
-		self.dismissErrorButton.setTransparent(true);
-		self.dismissErrorButton.setCursor(VIEW_CURSOR_POINTER);
-		self.dismissErrorButton.setToolTip("Dismiss error (Esc)");
-		self.dismissErrorButton.setAccessibilityLabel("Dismiss error");
-
-		self.errorBanner.attach(self.errorHeadlineLabel);
-		self.errorBanner.attach(self.errorCauseLabel);
-		self.errorBanner.attach(self.copyButtonSurface);
-		self.errorBanner.attach(self.copyErrorButton);
-		self.errorBanner.attach(self.dismissButtonSurface);
-		self.errorBanner.attach(self.dismissErrorButton);
+		self.errorBannerView = VpnErrorBanner(self.icons);
 
 		// Unified primary footer button (semantic IPanel backing + sibling transparent IButton)
 		self.primaryButtonSurface = GUI.createPanel(RGBA(10, 132, 255, 255), 8.0);
@@ -863,153 +1379,18 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.primaryButton.setCursor(VIEW_CURSOR_POINTER);
 		self.primaryButton.setToolTip(f"Select a WireGuard .conf file to configure the tunnel ({VpnWindow.shortcutText("O")})");
 
-		// Anchored Server Picker Popover
-		self.serverPickerPopover = Popover(self.actions, 248.0, 212.0);
-		self.serverPickerPopover.setStyle(RGBA(36, 39, 46, 255), RGBA(76, 82, 95, 255), 10.0);
-		self.serverPickerContent = GUI.createPanel(RGBA(36, 39, 46, 255), 0.0);
-		self.serverPickerContent.setDarkAppearance(true);
-		self.serverPickerTitleLabel = GUI.createLabel("Server Profiles");
-		self.serverPickerTitleLabel.setFont(12.5, true);
-		self.serverPickerTitleLabel.setTextColor(RGBA(242, 244, 248, 255));
-		self.serverPickerEmptyLabel = GUI.createLabel("No saved profiles yet");
-		self.serverPickerEmptyLabel.setFont(11.5, false);
-		self.serverPickerEmptyLabel.setTextColor(RGBA(155, 163, 178, 255));
-		self.serverPickerContent.attach(self.serverPickerTitleLabel);
-		self.serverPickerContent.attach(self.serverPickerEmptyLabel);
-
-		for (int i = 0; i < 5; i++) {
-			var rowSurface = GUI.createPanel(RGBA(46, 50, 59, 255), 6.0);
-			var rowCheck = GUI.createImageView();
-			rowCheck.setImage(self.icons.checkActive);
-			rowCheck.setVisible(false);
-			var rowLabel = GUI.createLabel("");
-			rowLabel.setFont(12.0, false);
-			rowLabel.setTextColor(RGBA(236, 240, 248, 255));
-			rowLabel.setWrapping(false);
-			rowSurface.attach(rowCheck);
-			rowSurface.attach(rowLabel);
-			var rowButton = GUI.createButton("");
-			rowButton.setRole(BUTTON_ROLE_DEFAULT);
-			rowButton.setBordered(false);
-			rowButton.setTransparent(true);
-			rowButton.setCursor(VIEW_CURSOR_POINTER);
-			rowButton.setAccessibilityLabel(f"Select server profile {i + 1}");
-			rowButton.onAction(VpnSelectServerRowAction(self, i), self.actions);
-			self.serverPickerContent.attach(rowSurface);
-			self.serverPickerContent.attach(rowButton);
-			self.serverRowSurfaces.push(rowSurface);
-			self.serverRowChecks.push(rowCheck);
-			self.serverRowLabels.push(rowLabel);
-			self.serverRowButtons.push(rowButton);
-		}
-
-		self.serverPickerDivider = GUI.createPanel(RGBA(58, 63, 74, 255), 0.0);
-		self.serverPickerBrowseSurface = GUI.createPanel(RGBA(48, 53, 63, 255), 6.0);
-		self.serverPickerBrowseSurface.setBorder(RGBA(78, 85, 99, 255), 1.0);
-		self.serverPickerBrowseIcon = GUI.createImageView();
-		self.serverPickerBrowseIcon.setImage(self.icons.folderEnabled);
-		self.serverPickerBrowseLabel = GUI.createLabel("Choose .conf File…");
-		self.serverPickerBrowseLabel.setFont(12.0, false);
-		self.serverPickerBrowseLabel.setTextColor(RGBA(236, 240, 248, 255));
-		self.serverPickerBrowseSurface.attach(self.serverPickerBrowseIcon);
-		self.serverPickerBrowseSurface.attach(self.serverPickerBrowseLabel);
-		self.serverPickerBrowseButton = GUI.createButton("Choose .conf File…");
-		self.serverPickerBrowseButton.setRole(BUTTON_ROLE_DEFAULT);
-		self.serverPickerBrowseButton.setBordered(false);
-		self.serverPickerBrowseButton.setTransparent(true);
-		self.serverPickerBrowseButton.setCursor(VIEW_CURSOR_POINTER);
-		self.serverPickerBrowseButton.setToolTip("Browse for another WireGuard configuration file");
-		self.serverPickerBrowseButton.setAccessibilityLabel("Choose WireGuard file");
-		self.serverPickerContent.attach(self.serverPickerDivider);
-		self.serverPickerContent.attach(self.serverPickerBrowseSurface);
-		self.serverPickerContent.attach(self.serverPickerBrowseButton);
-		self.serverPickerPopover.setContent(self.serverPickerContent, 10.0);
-
-		// Anchored Settings Popover (Kill Switch + Clear Recent + Done)
-		self.settingsPopover = Popover(self.actions, 292.0, 166.0);
-		self.settingsPopover.setStyle(RGBA(36, 39, 46, 255), RGBA(76, 82, 95, 255), 10.0);
-		self.settingsContent = GUI.createPanel(RGBA(36, 39, 46, 255), 0.0);
-		self.settingsContent.setDarkAppearance(true);
-		self.settingsTitleLabel = GUI.createLabel("Settings");
-		self.settingsTitleLabel.setFont(12.5, true);
-		self.settingsTitleLabel.setTextColor(RGBA(242, 244, 248, 255));
-		self.killSwitchRowIcon = GUI.createImageView();
-		self.killSwitchRowIcon.setImage(self.icons.lockDisabled);
-		self.killSwitchRowTitle = GUI.createLabel("Kill Switch");
-		self.killSwitchRowTitle.setFont(12.5, true);
-		self.killSwitchRowTitle.setTextColor(RGBA(242, 244, 248, 255));
-		self.killSwitchRowSubtitle = GUI.createLabel("Block traffic if tunnel drops");
-		self.killSwitchRowSubtitle.setFont(11.0, false);
-		self.killSwitchRowSubtitle.setTextColor(RGBA(155, 163, 178, 255));
-
-		self.killSwitchToggleSurface = GUI.createPanel(RGBA(58, 63, 75, 255), 12.0);
-		self.killSwitchToggleSurface.setBorder(RGBA(86, 93, 108, 255), 1.0);
-		self.killSwitchToggleLabel = GUI.createLabel("OFF");
-		self.killSwitchToggleLabel.setFont(11.0, true);
-		self.killSwitchToggleLabel.setAlignment(TEXT_ALIGN_CENTER);
-		self.killSwitchToggleLabel.setTextColor(RGBA(220, 224, 234, 255));
-		self.killSwitchToggleSurface.attach(self.killSwitchToggleLabel);
-
-		self.killSwitchToggleButton = GUI.createButton("OFF");
-		self.killSwitchToggleButton.setRole(BUTTON_ROLE_DEFAULT);
-		self.killSwitchToggleButton.setBordered(false);
-		self.killSwitchToggleButton.setTransparent(true);
-		self.killSwitchToggleButton.setCursor(VIEW_CURSOR_POINTER);
-		self.killSwitchToggleButton.setToolTip("Toggle VPN Kill Switch");
-		self.killSwitchToggleButton.setAccessibilityLabel("Toggle Kill Switch");
-
-		self.settingsDivider = GUI.createPanel(RGBA(58, 63, 74, 255), 0.0);
-		self.settingsClearRecentSurface = GUI.createPanel(RGBA(48, 53, 63, 255), 6.0);
-		self.settingsClearRecentSurface.setBorder(RGBA(78, 85, 99, 255), 1.0);
-		self.settingsClearRecentLabel = GUI.createLabel("Clear Recent");
-		self.settingsClearRecentLabel.setFont(11.5, false);
-		self.settingsClearRecentLabel.setAlignment(TEXT_ALIGN_CENTER);
-		self.settingsClearRecentLabel.setTextColor(RGBA(220, 224, 234, 255));
-		self.settingsClearRecentSurface.attach(self.settingsClearRecentLabel);
-		self.settingsClearRecentButton = GUI.createButton("Clear Recent");
-		self.settingsClearRecentButton.setRole(BUTTON_ROLE_DEFAULT);
-		self.settingsClearRecentButton.setBordered(false);
-		self.settingsClearRecentButton.setTransparent(true);
-		self.settingsClearRecentButton.setCursor(VIEW_CURSOR_POINTER);
-		self.settingsClearRecentButton.setToolTip("Clear saved recent profile history");
-		self.settingsClearRecentButton.setAccessibilityLabel("Clear recent profiles");
-
-		self.settingsCloseSurface = GUI.createPanel(RGBA(10, 132, 255, 255), 6.0);
-		self.settingsCloseSurface.setBorder(RGBA(74, 168, 255, 110), 1.0);
-		self.settingsCloseLabel = GUI.createLabel("Done");
-		self.settingsCloseLabel.setFont(11.5, true);
-		self.settingsCloseLabel.setAlignment(TEXT_ALIGN_CENTER);
-		self.settingsCloseLabel.setTextColor(RGBA(255, 255, 255, 255));
-		self.settingsCloseSurface.attach(self.settingsCloseLabel);
-		self.settingsCloseButton = GUI.createButton("Done");
-		self.settingsCloseButton.setRole(BUTTON_ROLE_PRIMARY);
-		self.settingsCloseButton.setBordered(false);
-		self.settingsCloseButton.setTransparent(true);
-		self.settingsCloseButton.setCursor(VIEW_CURSOR_POINTER);
-		self.settingsCloseButton.setToolTip("Close settings (Esc)");
-		self.settingsCloseButton.setAccessibilityLabel("Close settings");
-
-		self.settingsContent.attach(self.settingsTitleLabel);
-		self.settingsContent.attach(self.killSwitchRowIcon);
-		self.settingsContent.attach(self.killSwitchRowTitle);
-		self.settingsContent.attach(self.killSwitchRowSubtitle);
-		self.settingsContent.attach(self.killSwitchToggleSurface);
-		self.settingsContent.attach(self.killSwitchToggleButton);
-		self.settingsContent.attach(self.settingsDivider);
-		self.settingsContent.attach(self.settingsClearRecentSurface);
-		self.settingsContent.attach(self.settingsClearRecentButton);
-		self.settingsContent.attach(self.settingsCloseSurface);
-		self.settingsContent.attach(self.settingsCloseButton);
-		self.settingsPopover.setContent(self.settingsContent, 12.0);
+		// Anchored Server Picker and Settings popovers
+		self.serverPicker = VpnServerPickerPopover(self.actions, self.icons);
+		self.settingsSheet = VpnSettingsPopover(self.actions, self.icons);
 
 		// Attach main hierarchy first, then popover overlays at top z-order
 		self.root.attach(self.heroCard);
 		self.root.attach(self.profileCard);
-		self.root.attach(self.errorBanner);
+		self.root.attach(self.errorBannerView.view());
 		self.root.attach(self.primaryButtonSurface);
 		self.root.attach(self.primaryButton);
-		self.root.attach(self.serverPickerPopover.overlay());
-		self.root.attach(self.settingsPopover.overlay());
+		self.root.attach(self.serverPicker.overlay());
+		self.root.attach(self.settingsSheet.overlay());
 
 		self.window.attachRoot(self.root);
 
@@ -1021,17 +1402,10 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.serverPickerButton.onPointer(VpnServerPickerPointerHandler(self), self.actions);
 		self.settingsButton.onAction(VpnSettingsButtonAction(self), self.actions);
 		self.settingsButton.onPointer(VpnSettingsPointerHandler(self), self.actions);
-		self.serverPickerBrowseButton.onAction(VpnPickerBrowseAction(self), self.actions);
-		self.killSwitchToggleButton.onAction(VpnKillSwitchToggleAction(self), self.actions);
-		self.settingsClearRecentButton.onAction(VpnClearRecentAction(self), self.actions);
-		self.settingsCloseButton.onAction(VpnCloseSettingsAction(self), self.actions);
-		self.copyErrorButton.onAction(VpnCopyErrorAction(self), self.actions);
-		self.copyErrorButton.onPointer(VpnCopyErrorPointerHandler(self), self.actions);
-		self.dismissErrorButton.onAction(VpnDismissErrorAction(self), self.actions);
-		self.dismissErrorButton.onPointer(VpnDismissErrorPointerHandler(self), self.actions);
+		self.serverPicker.bindHandlers(self, self.actions);
+		self.settingsSheet.bindHandlers(self, self.actions);
+		self.errorBannerView.bindHandlers(self, self.actions);
 		self.profileCard.onPointer(VpnProfileCardPointerHandler(self), self.actions);
-		self.serverPickerPopover.onDismissed(VpnPopoverDismissedHandler(self), self.actions);
-		self.settingsPopover.onDismissed(VpnPopoverDismissedHandler(self), self.actions);
 		self.window.onKey(self, self.actions);
 		self.window.onStateChanged(VpnWindowStateObserver(self), self.actions);
 		self.window.onScreenChanged(VpnWindowScreenObserver(self), self.actions);
@@ -1079,11 +1453,11 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 	public string primaryButtonTitle() { return self.primaryButton.title(); }
 
-	public bool isErrorVisible() { return self.errorBanner.isVisible() && self.activeError != null; }
+	public bool isErrorVisible() { return self.errorBannerView.isVisible() && self.activeError != null; }
 
-	public bool isServerPickerOpen() { return self.serverPickerPopover.isVisible(); }
+	public bool isServerPickerOpen() { return self.serverPicker.isVisible(); }
 
-	public bool isSettingsOpen() { return self.settingsPopover.isVisible(); }
+	public bool isSettingsOpen() { return self.settingsSheet.isVisible(); }
 
 	public bool isKillSwitchEnabled() { return self.killSwitchStatus.isArmed(); }
 
@@ -1091,9 +1465,9 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 	public string statusSubtitleText() { return self.statusSubtitle.text(); }
 
-	public string killSwitchSubtitleText() { return self.killSwitchRowSubtitle.text(); }
+	public string killSwitchSubtitleText() { return self.settingsSheet.killSwitchSubtitleText(); }
 
-	public string killSwitchToggleText() { return self.killSwitchToggleLabel.text(); }
+	public string killSwitchToggleText() { return self.settingsSheet.killSwitchToggleText(); }
 
 	public double iconBackingScale() { return self.icons.scale; }
 
@@ -1150,8 +1524,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.closed = true;
 		if (self.window.isOpen()) {
 			try { self.statusSpinner.setRunning(false); } catch (string ignored) {}
-			try { self.serverPickerPopover.dismiss(); } catch (string ignored) {}
-			try { self.settingsPopover.dismiss(); } catch (string ignored) {}
+			try { self.serverPicker.dismiss(); } catch (string ignored) {}
+			try { self.settingsSheet.dismiss(); } catch (string ignored) {}
 		}
 		var idle = self.idleTimer;
 		self.idleTimer = null;
@@ -1195,8 +1569,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	public @ui void connect() {
 		if (self.closed || !self.profile.configured()) { return; }
 		if (self.actionInFlight != VPN_ACTION_NONE) { return; }
-		self.serverPickerPopover.dismiss();
-		self.settingsPopover.dismiss();
+		self.serverPicker.dismiss();
+		self.settingsSheet.dismiss();
 		self.clearErrorState();
 		self.actionInFlight = VPN_ACTION_CONNECT;
 		self.actionGeneration++;
@@ -1212,8 +1586,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.connect();
 			return;
 		}
-		self.serverPickerPopover.dismiss();
-		self.settingsPopover.dismiss();
+		self.serverPicker.dismiss();
+		self.settingsSheet.dismiss();
 		self.clearErrorState();
 		self.actionInFlight = VPN_ACTION_RECONNECT;
 		self.actionGeneration++;
@@ -1223,8 +1597,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 	public @ui void disconnect() {
 		if (self.closed || self.actionInFlight == VPN_ACTION_DISCONNECT) { return; }
-		self.serverPickerPopover.dismiss();
-		self.settingsPopover.dismiss();
+		self.serverPicker.dismiss();
+		self.settingsSheet.dismiss();
 		var prior = self.activeActionHandle;
 		self.activeActionHandle = null;
 		if (prior != null) { prior.cancel(); }
@@ -1246,43 +1620,41 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		if (self.closed) { return; }
 		VpnUiPhase current = self.phase();
 		if (current == VPN_UI_CONNECTING || current == VPN_UI_RECONNECTING || current == VPN_UI_DISCONNECTING) { return; }
-		self.settingsPopover.dismiss();
-		self.syncServerPickerContent();
-		self.serverPickerPopover.setHostSize(self.layoutWidth, self.layoutHeight);
-		self.serverPickerPopover.showAt(self.pickerAnchorX, self.pickerAnchorY, self.pickerAnchorW, self.pickerAnchorH, POPOVER_BOTTOM, 6.0);
-		self.layoutServerPickerContent();
+		self.settingsSheet.dismiss();
+		self.serverPicker.sync(self.recentFiles, self.file, current, self.icons);
+		self.serverPicker.setHostSize(self.layoutWidth, self.layoutHeight);
+		self.serverPicker.showAt(self.pickerAnchorX, self.pickerAnchorY, self.pickerAnchorW, self.pickerAnchorH, self.recentFiles.length);
 		self.styleServerPickerSurface();
 	}
 
 	public @ui void closeServerPicker() {
-		if (!self.serverPickerPopover.isVisible()) { return; }
-		self.serverPickerPopover.dismiss();
+		if (!self.serverPicker.isVisible()) { return; }
+		self.serverPicker.dismiss();
 		self.styleServerPickerSurface();
 	}
 
 	public @ui void toggleServerPicker() {
-		if (self.serverPickerPopover.isVisible()) { self.closeServerPicker(); }
+		if (self.serverPicker.isVisible()) { self.closeServerPicker(); }
 		else { self.openServerPicker(); }
 	}
 
 	public @ui void openSettings() {
 		if (self.closed) { return; }
-		self.serverPickerPopover.dismiss();
-		self.syncSettingsPopoverContent();
-		self.settingsPopover.setHostSize(self.layoutWidth, self.layoutHeight);
-		self.settingsPopover.showAt(self.settingsAnchorX, self.settingsAnchorY, self.settingsAnchorW, self.settingsAnchorH, POPOVER_BOTTOM, 6.0);
-		self.layoutSettingsPopoverContent();
+		self.serverPicker.dismiss();
+		self.settingsSheet.sync(self.killSwitchStatus, self.killSwitchDesired, self.recentFiles.isEmpty(), self.phase(), self.icons);
+		self.settingsSheet.setHostSize(self.layoutWidth, self.layoutHeight);
+		self.settingsSheet.showAt(self.settingsAnchorX, self.settingsAnchorY, self.settingsAnchorW, self.settingsAnchorH);
 		self.styleSettingsSurface();
 	}
 
 	public @ui void closeSettings() {
-		if (!self.settingsPopover.isVisible()) { return; }
-		self.settingsPopover.dismiss();
+		if (!self.settingsSheet.isVisible()) { return; }
+		self.settingsSheet.dismiss();
 		self.styleSettingsSurface();
 	}
 
 	public @ui void toggleSettings() {
-		if (self.settingsPopover.isVisible()) { self.closeSettings(); }
+		if (self.settingsSheet.isVisible()) { self.closeSettings(); }
 		else { self.openSettings(); }
 	}
 
@@ -1308,8 +1680,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		if (self.closed || self.chooserOpen) { return; }
 		VpnUiPhase current = self.phase();
 		if (current == VPN_UI_CONNECTING || current == VPN_UI_RECONNECTING || current == VPN_UI_DISCONNECTING || current == VPN_UI_CONNECTED) { return; }
-		self.serverPickerPopover.dismiss();
-		self.settingsPopover.dismiss();
+		self.serverPicker.dismiss();
+		self.settingsSheet.dismiss();
 		self.chooserOpen = true;
 		string initialDir = "";
 		if (!self.file.isEmpty()) {
@@ -1348,8 +1720,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		if (self.closed || targetPath.isEmpty()) { return; }
 		VpnUiPhase current = self.phase();
 		if (current == VPN_UI_CONNECTING || current == VPN_UI_RECONNECTING || current == VPN_UI_DISCONNECTING) { return; }
-		self.serverPickerPopover.dismiss();
-		self.settingsPopover.dismiss();
+		self.serverPicker.dismiss();
+		self.settingsSheet.dismiss();
 		self.clearErrorState();
 		if (current == VPN_UI_CONNECTED) {
 			self.actionInFlight = VPN_ACTION_RECONNECT;
@@ -1415,9 +1787,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		if (self.closed || !copied || !forErrorBanner || self.activeError == null) { return; }
 		self.copiedFeedback = true;
 		self.copyToken++;
-		self.copyErrorButton.setTitle("Copied");
-		self.copyButtonLabel.setText("Copied");
-		self.styleCopySurface();
+		self.errorBannerView.setCopyTitle("Copied");
 		self.layout(self.layoutWidth, self.layoutHeight);
 		var prior = self.copyResetTimer;
 		self.copyResetTimer = null;
@@ -1429,9 +1799,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		if (self.closed || token != self.copyToken) { return; }
 		self.copyResetTimer = null;
 		self.copiedFeedback = false;
-		self.copyErrorButton.setTitle("Copy");
-		self.copyButtonLabel.setText("Copy");
-		self.styleCopySurface();
+		self.errorBannerView.setCopyTitle("Copy");
 		if (self.activeError != null) { self.layout(self.layoutWidth, self.layoutHeight); }
 	}
 
@@ -1514,12 +1882,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.rawProblem = "";
 		self.activeError = null;
 		self.copiedFeedback = false;
-		self.copyHovered = false;
-		self.copyPressed = false;
-		self.dismissHovered = false;
-		self.dismissPressed = false;
-		self.copyErrorButton.setTitle("Copy");
-		self.copyButtonLabel.setText("Copy");
+		self.errorBannerView.resetInteractionState();
 		var prior = self.copyResetTimer;
 		self.copyResetTimer = null;
 		if (prior != null) { prior.cancel(); }
@@ -1529,8 +1892,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.rawProblem = message;
 		self.activeError = WireGuardProfile.normalizeError(message);
 		self.copiedFeedback = false;
-		self.copyErrorButton.setTitle("Copy");
-		self.copyButtonLabel.setText("Copy");
+		self.errorBannerView.setCopyTitle("Copy");
 	}
 
 	private @ui void scheduleIdleRefresh() {
@@ -1582,11 +1944,9 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		self.pickerIconInitialized = false;
 		self.settingsIconInitialized = false;
 		self.killSwitchHeroIconMode = -1;
-		self.killSwitchRowIconMode = -1;
-		self.dismissIconInitialized = false;
-		for rowCheck in self.serverRowChecks {
-			rowCheck.setImage(self.icons.checkActive);
-		}
+		self.settingsSheet.invalidateIcons();
+		self.errorBannerView.invalidateIcons();
+		self.serverPicker.updateIcons(self.icons);
 		self.render();
 	}
 
@@ -1680,20 +2040,12 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 	public @ui bool onCopyErrorPointer(AppPointerEvent event) {
 		if (self.closed) { return false; }
-		if (event.action == APP_POINTER_ENTERED) { self.copyHovered = true; self.styleCopySurface(); }
-		else if (event.action == APP_POINTER_EXITED) { self.copyHovered = false; self.copyPressed = false; self.styleCopySurface(); }
-		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.copyPressed = true; self.styleCopySurface(); }
-		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.copyPressed = false; self.styleCopySurface(); }
-		return false;
+		return self.errorBannerView.onCopyPointer(event);
 	}
 
 	public @ui bool onDismissErrorPointer(AppPointerEvent event) {
 		if (self.closed) { return false; }
-		if (event.action == APP_POINTER_ENTERED) { self.dismissHovered = true; self.styleDismissSurface(); }
-		else if (event.action == APP_POINTER_EXITED) { self.dismissHovered = false; self.dismissPressed = false; self.styleDismissSurface(); }
-		else if (event.action == APP_POINTER_PRESSED && event.button == APP_POINTER_BUTTON_PRIMARY) { self.dismissPressed = true; self.styleDismissSurface(); }
-		else if (event.action == APP_POINTER_RELEASED || event.action == APP_POINTER_CANCELLED) { self.dismissPressed = false; self.styleDismissSurface(); }
-		return false;
+		return self.errorBannerView.onDismissPointer(event, self.icons);
 	}
 
 	private @ui void stylePrimarySurface() {
@@ -1754,7 +2106,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 	private @ui void styleServerPickerSurface() {
 		bool enabled = self.serverPickerButton.isEnabled();
-		bool open = self.serverPickerPopover.isVisible();
+		bool open = self.serverPicker.isVisible();
 		if (!enabled) {
 			self.pickerHovered = false;
 			self.pickerPressed = false;
@@ -1782,7 +2134,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 	}
 
 	private @ui void styleSettingsSurface() {
-		bool open = self.settingsPopover.isVisible();
+		bool open = self.settingsSheet.isVisible();
 		bool bright = open || self.settingsHovered;
 		if (open || self.settingsPressed) {
 			self.settingsButtonSurface.setFill(RGBA(72, 80, 96, 255));
@@ -1801,204 +2153,13 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		}
 	}
 
-	private @ui void styleCopySurface() {
-		if (self.copyPressed) {
-			self.copyButtonSurface.setFill(RGBA(255, 255, 255, 16));
-			self.copyButtonSurface.setBorder(RGBA(255, 154, 148, 68), 1.0);
-			self.copyButtonLabel.setTextColor(RGBA(242, 206, 204, 255));
-		} else if (self.copyHovered) {
-			self.copyButtonSurface.setFill(RGBA(255, 255, 255, 42));
-			self.copyButtonSurface.setBorder(RGBA(255, 194, 188, 120), 1.0);
-			self.copyButtonLabel.setTextColor(RGBA(255, 255, 255, 255));
-		} else {
-			self.copyButtonSurface.setFill(RGBA(255, 255, 255, 26));
-			self.copyButtonSurface.setBorder(RGBA(255, 170, 164, 92), 1.0);
-			self.copyButtonLabel.setTextColor(RGBA(255, 232, 230, 255));
-		}
-	}
-
-	private @ui void styleDismissSurface() {
-		if (self.dismissPressed) {
-			self.dismissButtonSurface.setFill(RGBA(255, 255, 255, 16));
-			self.dismissButtonSurface.setBorder(RGBA(255, 154, 148, 68), 1.0);
-		} else if (self.dismissHovered) {
-			self.dismissButtonSurface.setFill(RGBA(255, 255, 255, 42));
-			self.dismissButtonSurface.setBorder(RGBA(255, 194, 188, 120), 1.0);
-		} else {
-			self.dismissButtonSurface.setFill(RGBA(255, 255, 255, 26));
-			self.dismissButtonSurface.setBorder(RGBA(255, 170, 164, 92), 1.0);
-		}
-		if (!self.dismissIconInitialized || self.dismissIconHoveredRendered != self.dismissHovered) {
-			self.dismissButtonIcon.setImage(self.dismissHovered ? self.icons.xmarkHovered : self.icons.xmarkNormal);
-			self.dismissIconHoveredRendered = self.dismissHovered;
-			self.dismissIconInitialized = true;
-		}
-	}
-
-	private @ui void syncServerPickerContent() {
-		int count = self.recentFiles.length < 5 ? self.recentFiles.length : 5;
-		self.serverPickerEmptyLabel.setVisible(count == 0);
-		VpnUiPhase current = self.phase();
-		bool canBrowse = current == VPN_UI_FIRST_RUN || current == VPN_UI_DISCONNECTED;
-		self.serverPickerBrowseButton.setEnabled(canBrowse);
-		if (canBrowse) {
-			self.serverPickerBrowseSurface.setFill(RGBA(48, 53, 63, 255));
-			self.serverPickerBrowseSurface.setBorder(RGBA(78, 85, 99, 255), 1.0);
-			self.serverPickerBrowseIcon.setImage(self.icons.folderEnabled);
-			self.serverPickerBrowseLabel.setTextColor(RGBA(236, 240, 248, 255));
-			self.serverPickerBrowseButton.setCursor(VIEW_CURSOR_POINTER);
-			self.serverPickerBrowseButton.setToolTip(f"Browse for another WireGuard configuration file ({VpnWindow.shortcutText("O")})");
-		} else {
-			self.serverPickerBrowseSurface.setFill(RGBA(38, 41, 48, 255));
-			self.serverPickerBrowseSurface.setBorder(RGBA(54, 58, 68, 255), 1.0);
-			self.serverPickerBrowseIcon.setImage(self.icons.folderDisabled);
-			self.serverPickerBrowseLabel.setTextColor(RGBA(104, 111, 124, 255));
-			self.serverPickerBrowseButton.setCursor(VIEW_CURSOR_DEFAULT);
-			self.serverPickerBrowseButton.setToolTip("Disconnect before importing a new .conf file");
-		}
-		for (int i = 0; i < 5; i++) {
-			bool show = i < count;
-			var rowSurface = self.serverRowSurfaces.get(i);
-			var rowCheck = self.serverRowChecks.get(i);
-			var rowLabel = self.serverRowLabels.get(i);
-			var rowButton = self.serverRowButtons.get(i);
-			rowSurface.setVisible(show);
-			rowButton.setVisible(show);
-			if (show) {
-				string path = self.recentFiles.get(i);
-				string title = self.recentMenuTitle(path, count);
-				bool isActive = !self.file.isEmpty() && path == self.file;
-				rowLabel.setText(title);
-				rowCheck.setVisible(isActive);
-				rowButton.setTitle(title);
-				rowButton.setToolTip(path);
-				if (isActive) {
-					rowSurface.setFill(RGBA(52, 199, 89, 28));
-					rowSurface.setBorder(RGBA(52, 199, 89, 96), 1.0);
-				} else {
-					rowSurface.setFill(RGBA(46, 50, 59, 255));
-					rowSurface.setBorder(RGBA(64, 70, 82, 255), 1.0);
-				}
-			}
-		}
-	}
-
-	private @ui void layoutServerPickerContent() {
-		double innerW = self.serverPickerPopover.cardWidth() - 20.0;
-		double innerH = self.serverPickerPopover.cardHeight() - 20.0;
-		self.serverPickerTitleLabel.arrange(2.0, 0.0, innerW - 4.0, 18.0);
-		int count = self.recentFiles.length < 5 ? self.recentFiles.length : 5;
-		if (count == 0) {
-			self.serverPickerEmptyLabel.arrange(2.0, 26.0, innerW - 4.0, 18.0);
-		}
-		double rowY = 24.0;
-		double rowH = 24.0;
-		for (int i = 0; i < count; i++) {
-			var rowSurface = self.serverRowSurfaces.get(i);
-			var rowCheck = self.serverRowChecks.get(i);
-			var rowLabel = self.serverRowLabels.get(i);
-			var rowButton = self.serverRowButtons.get(i);
-			rowSurface.arrange(0.0, rowY, innerW, rowH);
-			rowCheck.arrange(7.0, 6.0, 12.0, 12.0);
-			rowLabel.arrange(24.0, 3.0, innerW - 30.0, 18.0);
-			rowButton.arrange(0.0, rowY, innerW, rowH);
-			rowY = rowY + rowH + 4.0;
-		}
-		double browseH = 26.0;
-		double browseY = innerH - browseH;
-		double divY = browseY - 7.0;
-		self.serverPickerDivider.arrange(0.0, divY, innerW, 1.0);
-		self.serverPickerBrowseSurface.arrange(0.0, browseY, innerW, browseH);
-		self.serverPickerBrowseIcon.arrange(8.0, 6.0, 13.0, 13.0);
-		self.serverPickerBrowseLabel.arrange(26.0, 4.0, innerW - 32.0, 18.0);
-		self.serverPickerBrowseButton.arrange(0.0, browseY, innerW, browseH);
-	}
-
-	private @ui void syncSettingsPopoverContent() {
-		KillSwitchPresentation pres = KillSwitchPresentation.fromStatus(self.killSwitchStatus, self.killSwitchDesired);
-		bool armed = pres.showArmedBadge;
-		bool warn = !armed && (pres.showWarningBadge || self.killSwitchStatus.needsHelper());
-		int desiredIconMode = armed ? 1 : (warn ? 2 : 0);
-		if (self.killSwitchRowIconMode != desiredIconMode) {
-			self.killSwitchRowIcon.setImage(armed ? self.icons.lockEnabled : (warn ? self.icons.lockWarning : self.icons.lockDisabled));
-			self.killSwitchRowIconMode = desiredIconMode;
-		}
-		self.killSwitchRowSubtitle.setText(pres.settingsSubtitle);
-		self.killSwitchToggleLabel.setText(pres.toggleText);
-		self.killSwitchToggleButton.setTitle(pres.toggleText);
-		if (armed) {
-			self.killSwitchRowSubtitle.setTextColor(RGBA(116, 224, 142, 255));
-			self.killSwitchToggleSurface.setFill(RGBA(52, 199, 89, 255));
-			self.killSwitchToggleSurface.setBorder(RGBA(98, 224, 130, 255), 1.0);
-			self.killSwitchToggleLabel.setTextColor(RGBA(14, 24, 18, 255));
-			self.killSwitchToggleButton.setToolTip("Disable OS firewall Kill Switch");
-		} else if (warn) {
-			self.killSwitchRowSubtitle.setTextColor(RGBA(245, 166, 35, 255));
-			self.killSwitchToggleSurface.setFill(RGBA(245, 166, 35, 34));
-			self.killSwitchToggleSurface.setBorder(RGBA(245, 166, 35, 145), 1.0);
-			self.killSwitchToggleLabel.setTextColor(RGBA(255, 206, 98, 255));
-			string detailTip = !self.killSwitchStatus.detail.isEmpty() ? self.killSwitchStatus.detail : "Kill Switch requires privileged OS firewall helper";
-			self.killSwitchToggleButton.setToolTip(detailTip);
-		} else {
-			self.killSwitchRowSubtitle.setTextColor(RGBA(155, 163, 178, 255));
-			self.killSwitchToggleSurface.setFill(RGBA(58, 63, 75, 255));
-			self.killSwitchToggleSurface.setBorder(RGBA(86, 93, 108, 255), 1.0);
-			self.killSwitchToggleLabel.setTextColor(RGBA(220, 224, 234, 255));
-			self.killSwitchToggleButton.setToolTip("Enable OS firewall Kill Switch");
-		}
-		bool canClear = !self.recentFiles.isEmpty() && self.phase() != VPN_UI_CONNECTING && self.phase() != VPN_UI_RECONNECTING && self.phase() != VPN_UI_DISCONNECTING;
-		self.settingsClearRecentButton.setEnabled(canClear);
-		if (canClear) {
-			self.settingsClearRecentSurface.setFill(RGBA(48, 53, 63, 255));
-			self.settingsClearRecentSurface.setBorder(RGBA(78, 85, 99, 255), 1.0);
-			self.settingsClearRecentLabel.setTextColor(RGBA(220, 224, 234, 255));
-			self.settingsClearRecentButton.setCursor(VIEW_CURSOR_POINTER);
-		} else {
-			self.settingsClearRecentSurface.setFill(RGBA(38, 41, 48, 255));
-			self.settingsClearRecentSurface.setBorder(RGBA(54, 58, 68, 255), 1.0);
-			self.settingsClearRecentLabel.setTextColor(RGBA(104, 111, 124, 255));
-			self.settingsClearRecentButton.setCursor(VIEW_CURSOR_DEFAULT);
-		}
-	}
-
-	private @ui void layoutSettingsPopoverContent() {
-		double innerW = self.settingsPopover.cardWidth() - 24.0;
-		double innerH = self.settingsPopover.cardHeight() - 24.0;
-		self.settingsTitleLabel.arrange(0.0, 0.0, innerW, 18.0);
-		double rowY = 28.0;
-		self.killSwitchRowIcon.arrange(0.0, rowY + 6.0, 16.0, 16.0);
-		double toggleW = 48.0;
-		double toggleH = 24.0;
-		double toggleX = innerW - toggleW;
-		double textX = 24.0;
-		double textW = toggleX - textX - 8.0;
-		self.killSwitchRowTitle.arrange(textX, rowY, textW, 18.0);
-		self.killSwitchRowSubtitle.arrange(textX, rowY + 18.0, textW, 16.0);
-		self.killSwitchToggleSurface.arrange(toggleX, rowY + 4.0, toggleW, toggleH);
-		self.killSwitchToggleLabel.arrange(2.0, 3.0, toggleW - 4.0, 16.0);
-		self.killSwitchToggleButton.arrange(toggleX, rowY + 4.0, toggleW, toggleH);
-
-		double footerH = 26.0;
-		double footerY = innerH - footerH;
-		double divY = footerY - 12.0;
-		self.settingsDivider.arrange(0.0, divY, innerW, 1.0);
-		double doneW = 68.0;
-		double clearW = innerW - doneW - 8.0;
-		self.settingsClearRecentSurface.arrange(0.0, footerY, clearW, footerH);
-		self.settingsClearRecentLabel.arrange(4.0, 4.0, clearW - 8.0, 18.0);
-		self.settingsClearRecentButton.arrange(0.0, footerY, clearW, footerH);
-		self.settingsCloseSurface.arrange(innerW - doneW, footerY, doneW, footerH);
-		self.settingsCloseLabel.arrange(4.0, 4.0, doneW - 8.0, 18.0);
-		self.settingsCloseButton.arrange(innerW - doneW, footerY, doneW, footerH);
-	}
-
 	private string revealConfigLabel() { return Platform.isApple() ? "Reveal Config in Finder" : "Reveal Config in File Manager"; }
 
-	private string recentMenuTitle(string path, int count) {
+	class string recentMenuTitleFor(Vector<string> recentFiles, string path, int count) {
 		string stem = WireGuardProfile.displayNameForPath(path);
 		int dupCount = 0;
 		for (int i = 0; i < count; i++) {
-			if (WireGuardProfile.displayNameForPath(self.recentFiles.get(i)) == stem) { dupCount++; }
+			if (WireGuardProfile.displayNameForPath(recentFiles.get(i)) == stem) { dupCount++; }
 		}
 		if (dupCount > 1) {
 			string parent = PathTools.basename(PathTools.dirname(path));
@@ -2006,6 +2167,8 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		}
 		return stem;
 	}
+
+	private string recentMenuTitle(string path, int count) { return VpnWindow.recentMenuTitleFor(self.recentFiles, path, count); }
 
 	private Menu buildRecentProfilesMenu(bool canSwitch) {
 		var recentMenu = Menu("Recent Profiles");
@@ -2054,11 +2217,11 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		VpnUiPhase current = self.phase();
 
 		if (event.key == APP_KEY_ESCAPE && noMods) {
-			if (self.settingsPopover.handleKey(event)) {
+			if (self.settingsSheet.handleKey(event)) {
 				self.styleSettingsSurface();
 				return true;
 			}
-			if (self.serverPickerPopover.handleKey(event)) {
+			if (self.serverPicker.handleKey(event)) {
 				self.styleServerPickerSurface();
 				return true;
 			}
@@ -2088,7 +2251,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			}
 			return false;
 		}
-		if (self.serverPickerPopover.isVisible() || self.settingsPopover.isVisible()) {
+		if (self.serverPicker.isVisible() || self.settingsSheet.isVisible()) {
 			return false;
 		}
 		if ((event.key == APP_KEY_ENTER && (noMods || onlyPrimary)) || (event.key == APP_KEY_SPACE && noMods)) {
@@ -2210,25 +2373,7 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 		}
 	}
 
-	private @ui double computeErrorBannerHeight(double width) {
-		double w = width < 320.0 ? 320.0 : width;
-		double contentW = w - 32.0;
-		double errUsableW = contentW - 2.0 - 30.0;
-		if (errUsableW < 120.0) { errUsableW = 120.0; }
-		self.errorCauseLabel.arrange(15.0, 36.0, errUsableW, 60.0);
-		double measured = Math.ceil(self.errorCauseLabel.fittingHeight());
-		int charsPerLine = (int)Math.floor(errUsableW / 6.1);
-		if (charsPerLine < 24) { charsPerLine = 24; }
-		int textLen = self.errorCauseLabel.text().length;
-		int estLines = textLen > 0 ? ((textLen + charsPerLine - 1) / charsPerLine) : 1;
-		double estHeight = (double)estLines * 14.5;
-		double needed = measured > estHeight ? measured : estHeight;
-		double causeH = Math.ceil(needed) + 14.0;
-		if (causeH < 42.0) { causeH = 42.0; }
-		if (causeH > 96.0) { causeH = 96.0; }
-		// 2px panel borders + 8px top pad + 24px action row + 4px gap + causeH + 4px bottom pad
-		return 42.0 + causeH;
-	}
+	private @ui double computeErrorBannerHeight(double width) { return self.errorBannerView.computeHeight(width); }
 
 	private @ui void syncErrorWindowHeight() {
 		if (self.closed || !self.window.isOpen()) { return; }
@@ -2422,20 +2567,10 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 			self.routingValueLabel.setToolTip("");
 		}
 
-		var err = self.activeError;
-		self.errorBanner.setVisible(err != null);
-		if (err != null) {
-			self.errorHeadlineLabel.setText(err.headline);
-			self.errorCauseLabel.setText(err.cause);
-			string copyTitle = self.copiedFeedback ? "Copied" : "Copy";
-			self.copyErrorButton.setTitle(copyTitle);
-			self.copyButtonLabel.setText(copyTitle);
-			self.styleCopySurface();
-			self.styleDismissSurface();
-		}
+		self.errorBannerView.render(self.activeError, self.copiedFeedback, self.icons);
 
-		if (self.serverPickerPopover.isVisible()) { self.syncServerPickerContent(); }
-		if (self.settingsPopover.isVisible()) { self.syncSettingsPopoverContent(); }
+		if (self.serverPicker.isVisible()) { self.serverPicker.sync(self.recentFiles, self.file, current, self.icons); }
+		if (self.settingsSheet.isVisible()) { self.settingsSheet.sync(self.killSwitchStatus, self.killSwitchDesired, self.recentFiles.isEmpty(), current, self.icons); }
 
 		self.syncErrorWindowHeight();
 		self.syncMenuBar();
@@ -2603,47 +2738,12 @@ class VpnWindow implements IWindowKeyHandler, IMenuHandler {
 
 		// Arrange Error Banner & children
 		if (showError) {
-			self.errorBanner.arrange(margin, errorY, contentW, errorH);
-			double errInnerW = contentW - 2.0;
-			double errInnerH = errorH - 2.0;
-			double errPadX = 15.0;
-			double errPadY = 8.0;
-			double errUsableW = errInnerW - errPadX * 2.0;
-
-			double btnH = 24.0;
-			double dismissW = 24.0;
-			double copyFitW = Math.ceil(self.copyButtonLabel.fittingWidth());
-			double copyW = copyFitW + 20.0;
-			if (copyW < 52.0) { copyW = 52.0; }
-			if (copyW > 72.0) { copyW = 72.0; }
-			double dismissX = errPadX + errUsableW - dismissW;
-			double copyX = dismissX - 6.0 - copyW;
-			double headlineW = copyX - errPadX - 8.0;
-			if (headlineW < 60.0) { headlineW = 60.0; }
-
-			self.errorHeadlineLabel.arrange(errPadX, errPadY + Math.floor((btnH - 18.0) * 0.5), headlineW, 18.0);
-
-			self.copyButtonSurface.arrange(copyX, errPadY, copyW, btnH);
-			double copyInnerW = copyW - 2.0;
-			double copyInnerH = btnH - 2.0;
-			self.copyButtonLabel.arrange(4.0, Math.floor((copyInnerH - 18.0) * 0.5), copyInnerW - 8.0, 18.0);
-			self.copyErrorButton.arrange(copyX, errPadY, copyW, btnH);
-
-			self.dismissButtonSurface.arrange(dismissX, errPadY, dismissW, btnH);
-			double dismissInnerW = dismissW - 2.0;
-			double dismissInnerH = btnH - 2.0;
-			self.dismissButtonIcon.arrange(Math.floor((dismissInnerW - 12.0) * 0.5), Math.floor((dismissInnerH - 12.0) * 0.5), 12.0, 12.0);
-			self.dismissErrorButton.arrange(dismissX, errPadY, dismissW, btnH);
-
-			double causeY = errPadY + btnH + 4.0;
-			double causeH = errInnerH - causeY - 4.0;
-			if (causeH < 40.0) { causeH = 40.0; }
-			self.errorCauseLabel.arrange(errPadX, causeY, errUsableW, causeH);
+			self.errorBannerView.layout(margin, errorY, contentW, errorH);
 		}
 
-		self.serverPickerPopover.setHostSize(w, h);
-		self.settingsPopover.setHostSize(w, h);
-		if (self.serverPickerPopover.isVisible()) { self.layoutServerPickerContent(); }
-		if (self.settingsPopover.isVisible()) { self.layoutSettingsPopoverContent(); }
+		self.serverPicker.setHostSize(w, h);
+		self.settingsSheet.setHostSize(w, h);
+		if (self.serverPicker.isVisible()) { self.serverPicker.layout(self.recentFiles.length); }
+		if (self.settingsSheet.isVisible()) { self.settingsSheet.layout(); }
 	}
 }

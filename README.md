@@ -33,10 +33,12 @@ The module installs `btrvpn`, `btrvpn-tray`, the launcher, and the `/run/wrapper
 ## Build and test
 
 ```sh
+btrc-build build       # compile btrvpn, btrvpn-tray, btrvpn-killswitch
+btrc-build check       # pure-BTRC, class-LOC, and format checks
 nix build .#btrvpn
-btrc-build unit   # unit-btrvpn: settings, key-file hygiene, nftables and pf rules
-btrc-build vm     # vm-tunnel: two-machine WireGuard test (needs KVM)
-btrc-build lint   # nix flake check --no-build
+btrc-build task unit   # unit-btrvpn: settings, key-file hygiene, nftables and pf rules
+btrc-build task vm     # vm-tunnel: two-machine WireGuard test (needs KVM, Linux only)
+btrc-build task lint   # nix flake check --no-build
 ```
 
-The flake packages `x86_64-linux` and `aarch64-linux`. The program also builds and runs on macOS.
+The flake packages `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.

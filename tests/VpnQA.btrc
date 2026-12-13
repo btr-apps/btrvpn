@@ -305,8 +305,10 @@ void verifySecurityAndUxContracts(Settings settings, QaControlledTunnel tunnel, 
 	var unprivScope = CallbackScope();
 	var unprivKs = QaControlledKillSwitch(false);
 	settings.setKillSwitch(true); // Simulate persisted preference without active OS rules!
-	var unprivWin = VpnWindow(settings, tunnel, unprivScope, unprivKs);
+	VpnWindow? unprivWinOpt = null;
 	try {
+		var unprivWin = VpnWindow(settings, tunnel, unprivScope, unprivKs);
+		unprivWinOpt = unprivWin;
 		unprivWin.open();
 		Expect.isFalse(unprivWin.isKillSwitchEnabled(), "unprivileged window never reports Kill Switch enabled");
 		Expect.isFalse(unprivWin.statusSubtitleText().toLower().contains("armed"), "unprivileged disconnected subtitle never says armed");
@@ -332,8 +334,10 @@ void verifySecurityAndUxContracts(Settings settings, QaControlledTunnel tunnel, 
 		Expect.strEq(unprivWin.killSwitchToggleText(), "OFF", "toggle stays OFF after privilege failure");
 		Expect.isFalse(unprivWin.statusSubtitleText().toLower().contains("armed"), "subtitle never says armed after privilege failure");
 	} finally {
-		unprivWin.close();
-		if (unprivWin.nativeWindow().isOpen()) { unprivWin.nativeWindow().close(); }
+		if (unprivWinOpt != null) {
+			unprivWinOpt.close();
+			if (unprivWinOpt.nativeWindow().isOpen()) { unprivWinOpt.nativeWindow().close(); }
+		}
 		unprivScope.cancel();
 		settings.setKillSwitch(false);
 	}
@@ -344,8 +348,10 @@ void verifySecurityAndUxContracts(Settings settings, QaControlledTunnel tunnel, 
 	long long startedAgo = DateTime.nowUtc().toUnix() - 125LL;
 	settings.setConnectedSince(startedAgo);
 	tunnel.forceState(2); // TUNNEL_UP
-	var uptimeWin = VpnWindow(settings, tunnel, uptimeScope, uptimeKs);
+	VpnWindow? uptimeWinOpt = null;
 	try {
+		var uptimeWin = VpnWindow(settings, tunnel, uptimeScope, uptimeKs);
+		uptimeWinOpt = uptimeWin;
 		uptimeWin.open();
 		Expect.isTrue(uptimeWin.phase() == VPN_UI_CONNECTED, "reopened window observes existing active tunnel");
 		string subtitle = uptimeWin.statusSubtitleText();
@@ -358,8 +364,10 @@ void verifySecurityAndUxContracts(Settings settings, QaControlledTunnel tunnel, 
 		Expect.isTrue(uptimeWin.nativeWindow().isOpen(), "Escape while Connected never quits/closes window");
 		Expect.isTrue(uptimeWin.phase() == VPN_UI_CONNECTED, "Escape while Connected never drops active VPN tunnel");
 	} finally {
-		uptimeWin.close();
-		if (uptimeWin.nativeWindow().isOpen()) { uptimeWin.nativeWindow().close(); }
+		if (uptimeWinOpt != null) {
+			uptimeWinOpt.close();
+			if (uptimeWinOpt.nativeWindow().isOpen()) { uptimeWinOpt.nativeWindow().close(); }
+		}
 		uptimeScope.cancel();
 		tunnel.forceState(0);
 		settings.clearConnectedSince();

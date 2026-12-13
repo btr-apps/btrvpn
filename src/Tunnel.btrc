@@ -17,10 +17,10 @@ enum TunnelBackendKind {
 };
 
 interface ITunnel {
-	TunnelState state();
-	string interfaceName();
-	void connect(string file);
-	void disconnect();
+	@blocking(io) TunnelState state();
+	@blocking(io) string interfaceName();
+	@blocking(io) void connect(string file);
+	@blocking(io) void disconnect();
 }
 
 // Manages verified 0o700 owner-only runtime directories and 0o600 secret config files
@@ -290,7 +290,7 @@ class Tunnel implements ITunnel {
 		return "";
 	}
 
-	public string interfaceName() {
+	public @blocking(io) string interfaceName() {
 		if (Platform.isMacOS()) {
 			string active = self.macosActiveUtunInterface();
 			return active.isEmpty() ? "utun" : active;
@@ -298,7 +298,7 @@ class Tunnel implements ITunnel {
 		return self.profile;
 	}
 
-	public TunnelState state() {
+	public @blocking(io) TunnelState state() {
 		TunnelBackendKind backend = self.activeBackend();
 		if (backend == TUNNEL_BACKEND_NMCLI) {
 			ExecResult shown = self.nmcli(["-g", "GENERAL.STATE", "connection", "show", self.profile]);
@@ -383,7 +383,7 @@ class Tunnel implements ITunnel {
 		TunnelSecretFile.writePrivateConfig(self.teardownDir(dir), f"{self.profile}.conf", sanitized);
 	}
 
-	public void connect(string file) {
+	public @blocking(io) void connect(string file) {
 		if (file.isEmpty()) { throw "Choose a WireGuard file first"; }
 		if (!FileSystem.isFile(file)) { throw f"{file} is not there"; }
 		self.disconnect();
@@ -409,7 +409,7 @@ class Tunnel implements ITunnel {
 		self.connectWgQuick(file);
 	}
 
-	public void disconnect() {
+	public @blocking(io) void disconnect() {
 		string dir = "";
 		try { dir = self.runtimeDir(); } catch (string ignored) {}
 		string staged = dir.isEmpty() ? "" : self.stagedConfigPath(dir);
